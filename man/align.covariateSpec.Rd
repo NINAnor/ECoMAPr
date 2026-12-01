@@ -13,6 +13,7 @@
   ymax = NULL,
   cellres = NULL,
   forceAlign = FALSE,
+  tmpdir = tempdir(),
   ...
 )
 }
@@ -51,11 +52,16 @@ calculated automatically from the finest resolution layer in the covariate.}
 \item{forceAlign}{If \code{TRUE}, create a new aligned raster object and
 save it even if the existing layers are already aligned.}
 
+\item{tmpdir}{A character scalar containing the directory location for
+temporary raster products generated during the alignment process.}
+
 \item{...}{Named arguments that can be used as arguments for
 \code{\link[terra]{writeRaster}} when saving the aligned SpatRaster object.
 It is often useful to set a \code{filename} argument to direct the output
 for the aligned raster (otherwise the location defaults to
-\code{tempfile(fileext = ".gif")}).}
+\code{tempfile(fileext = ".gif")}). These options (except for
+\code{filename}) are also passed to the \code{\link[terra]{project}} and/or
+\code{\link[terra]{resample}} functions during alignment procedures.}
 }
 \value{
 A \code{"covariateSpec"} object containing the unevaluated
@@ -67,6 +73,7 @@ spatial extent, resolution, and coordinate reference system.
 }
 \seealso{
 \code{\link[terra]{crs}}, \code{\link[terra]{writeRaster}},
+\code{\link[terra]{project}}, \code{\link[terra]{resample}},
 \code{\link{specifyCovariate}}
 }
 \author{

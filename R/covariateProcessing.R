@@ -614,20 +614,26 @@ getCovariateLayerSpatialInfo <- function(spec, crs = NULL, xmin = NULL, xmax = N
 #' calculated automatically from the finest resolution layer in the covariate.
 #' @param forceAlign If \code{TRUE}, create a new aligned raster object and
 #' save it even if the existing layers are already aligned.
+#' @param tmpdir A character scalar containing the directory location for
+#' temporary raster products generated during the alignment process.
 #' @param ... Named arguments that can be used as arguments for
 #' \code{\link[terra]{writeRaster}} when saving the aligned SpatRaster object.
 #' It is often useful to set a \code{filename} argument to direct the output
 #' for the aligned raster (otherwise the location defaults to
-#' \code{tempfile(fileext = ".gif")}).
+#' \code{tempfile(fileext = ".gif")}). These options (except for
+#' \code{filename}) are also passed to the \code{\link[terra]{project}} and/or
+#' \code{\link[terra]{resample}} functions during alignment procedures.
 #' 
 #' @return A \code{"covariateSpec"} object containing the unevaluated
 #' expressions to import the aligned covariate information.
 #' 
 #' @author Joseph D. Chipperfield, \email{joechip90@@googlemail.com}
 #' @seealso \code{\link[terra]{crs}}, \code{\link[terra]{writeRaster}},
+#'  \code{\link[terra]{project}}, \code{\link[terra]{resample}},
 #'  \code{\link{specifyCovariate}}
 #' @export
-align.covariateSpec <- function(spec, crs = NULL, xmin = NULL, xmax = NULL, ymin = NULL, ymax = NULL, cellres = NULL, forceAlign = FALSE, ...) {
+align.covariateSpec <- function(spec, crs = NULL, xmin = NULL, xmax = NULL, ymin = NULL, ymax = NULL, cellres = NULL, forceAlign = FALSE, tmpdir = tempdir(), ...) {
+  # Sanity check the force align argument
   inforcealign <- forceAlign
   if(is.null(inforcealign)) {
     inforcealign <- FALSE
@@ -645,21 +651,37 @@ align.covariateSpec <- function(spec, crs = NULL, xmin = NULL, xmax = NULL, ymin
   if(is.na(inforcealign)) {
     inforcealign <- FALSE
   }
+  # Sanity check the tmpdir argument
+  intmpdir <- tmpdir
+  if(is.null(intmpdir)) {
+    intmpdir <- tempdir()
+  } else {
+    intmpdir <- tryCatch(as.character(intmpdir), error = function(err) {
+      stop("temporary directory is an invalid data type: ", err)
+    })
+  }
+  if(length(intmpdir) <= 0) {
+    intmpdir <- tempdir()
+  } else if(length(intmpdir) > 1) {
+    warning("temporary directory argument has a length greater than one: only the first element will be used")
+    intmpdir <- intmpdir[1]
+  }
+  if(is.na(intmpdir)) {
+    intmpdir <- tempdir()
+  }
   # Retrieve the covariate layer spatial information
   rastDef <- getCovariateLayerSpatialInfo(spec, crs, xmin, xmax, ymin, ymax, cellres)
   outSpec <- spec
   if(inforcealign || !all(attr(rastDef, "alignStatus"))) {
     # If the rasters aren't already aligned (or if the user is forcing the alignment) then align them
-    # Assemble the other arguments as arguments for the writeRaster function
+    # Assemble the other arguments as arguments for the writeRaster, project, and resample functions
     writeArgs <- list(...)
-    if(is.null(writeArgs$filename)) {
-      writeArgs$filename <- tempfile(fileext = ".gif")
-    }
     if(is.null(writeArgs$filetype)) {
       writeArgs$filetype <- "COG"
     }
-    # Initialise a temporary raster object
-    writeArgs$x <- terra::rast(
+    projectArgs <- resampleArgs <- writeArgs
+    # Initialise a temporary raster object and put it in the relevant argument of the respective functions
+    projectArgs$y <- resampleArgs$y <- writeArgs$x <- terra::rast(
       xmin = attr(rastDef, "align_boundary")["xmin"],
       xmax = attr(rastDef, "align_boundary")["xmax"],
       ymin = attr(rastDef, "align_boundary")["ymin"],
@@ -671,36 +693,59 @@ align.covariateSpec <- function(spec, crs = NULL, xmin = NULL, xmax = NULL, ymin
         attr(rastDef, "align_crs")
       ),
       resolution = attr(rastDef, "align_cellres"),
-      nlyrs = length(rastDef), names = names(rastDef))
-    cellCoords <- sf::st_as_sf(as.data.frame(terra::xyFromCell(writeArgs$x, 1:(terra::ncell(writeArgs$x)))), coords = c("x", "y"), crs = sf::st_crs(writeArgs$x))
-    covValues <- sapply(X = 1:length(rastDef), FUN = function(curIndex, rastDef, tmpRast, spec, cellCoords) {
-      # Load the raster
-      covRaster <- eval(spec[[curIndex]])
-      outValues <- rep(NA, terra::ncell(tmpRast))
-      if(
-        sf::st_crs(rastDef[[curIndex]]$crs) == sf::st_crs(terra::crs(tmpRast)) &&
-        rastDef[[curIndex]]$xmin == terra::xmin(tmpRast) &&
-        rastDef[[curIndex]]$xmax == terra::xmax(tmpRast) &&
-        rastDef[[curIndex]]$ymin == terra::ymin(tmpRast) &&
-        rastDef[[curIndex]]$ymax == terra::ymax(tmpRast) &&
-        all(rastDef[[curIndex]]$cellres == terra::res(tmpRast))
+      nlyrs = 1)
+    # If a filename hasn't been provided then setup a temporary one for the output raster
+    if(is.null(writeArgs$filename)) {
+      writeArgs$filename <- tempfile(fileext = ".gif")
+    }
+    if(is.null(projectArgs$method)) {
+      # If the new cell estimation method has not been set then default to bilinear interpolation for scalar covariates
+      # and nearest neighbour for other covariates
+      projectArgs$method <- resampleArgs$method <- ifelse(inherits(attr(spec, "metadata"), "scalarcovmetadata"), "bilinear", "near")
+    }
+    # Utility function that extracts the arguments of the resample and project methods using
+    # SpatRaster signatures
+    getArgs <- function(infun, sig) {
+      localExpr <- body(methods::getMethod(infun, signature = sig))[[2]]
+      eval(localExpr)
+      outArgs <- methods::formalArgs(.local)
+      outArgs[!(outArgs %in% c("...", "filename", "x"))]
+    }
+    projectArgNames <- getArgs(terra::project, c("SpatRaster"))
+    resampleArgNames <- getArgs(terra::resample, c("SpatRaster", "SpatRaster"))
+    writeArgs <- writeArgs[!(names(writeArgs) %in% unique(projectArgNames, resampleArgNames))]
+    writeArgs$x <- terra::rast(lapply(X = spec, FUN = function(curSpec, writeArgs, projectArgs, resampleArgs, tmpdir) {
+      # Load the raster specification
+      outRaster <- eval(curSpec)
+      message("Aligning result of ", deparse1(curSpec), " ... ", appendLF = FALSE)
+      if(sf::st_crs(outRaster) != sf::st_crs(writeArgs$x)) {
+        # The raster needs to be projected
+        message("reprojecting and resampling layer")
+        tempArgs <- append(projectArgs, writeArgs)
+        tempArgs$x <- outRaster
+        tempArgs$filename <- tempfile(tmpdir = tmpdir, fileext = ".gif")
+        outRaster <- do.call(terra::project, tempArgs)
+      } else if(
+        terra::xmin(writeArgs$x) != terra::xmin(outRaster) ||
+        terra::xmax(writeArgs$x) != terra::xmax(outRaster) ||
+        terra::ymin(writeArgs$x) != terra::ymin(outRaster) ||
+        terra::ymax(writeArgs$x) != terra::ymax(outRaster) ||
+        any(terra::res(writeArgs$x) != terra::res(outRaster))
       ) {
-        # Rasters are already aligned: just copy the values across
-        outValues <- terra::values(covRaster)[, 1]
+        # The raster needs to be resampled
+        message("resampling layer")
+        tempArgs <- append(resampleArgs, writeArgs)
+        tempArgs$x <- outRaster
+        tempArgs$filename <- tempfile(tmpdir = tmpdir, fileext = ".gif")
+        outRaster <- do.call(terra::resample, tempArgs)
       } else {
-        # Rasters are not aligned: retrieve cell values
-        tmpCoords <- cellCoords
-        if(sf::st_crs(rastDef[[curIndex]]$crs) != sf::st_crs(terra::crs(tmpRast))) {
-          tmpCoords <- sf::st_transform(cellCoords, rastDef[[curIndex]]$crs)
-        }
-        outValues <- terra::extract(covRaster, tmpCoords, ID = FALSE)[, 1]
+        message("layer already aligned")
       }
-      outValues
-    }, rastDef = rastDef, tmpRast = writeArgs$x, spec = spec, cellCoords = cellCoords)
-    writeArgs$x <- terra::setValues(writeArgs$x, values = covValues, keepnames = TRUE)
+      outRaster
+    }, writeArgs = writeArgs, projectArgs = projectArgs[names(projectArgs) %in% projectArgNames], resampleArgs = resampleArgs[names(resampleArgs) %in% resampleArgNames], tmpdir = intmpdir))
     # Write the raster to the output location
     do.call(terra::writeRaster, writeArgs)
-    # do.call(terra::writeRaster, writeArgs)
+    # Update the aligned raster specification
     outSpec <- lapply(X = 1:(terra::nlyr(writeArgs$x)), FUN = function(lyrIndx, rastLoc, lyrDates) {
       outVal <- NULL
       if(is.null(lyrDates)) {
@@ -710,6 +755,7 @@ align.covariateSpec <- function(spec, crs = NULL, xmin = NULL, xmax = NULL, ymin
       }
       outVal
     }, rastLoc = writeArgs$filename, lyrDates = names(spec))
+    attributes(outSpec) <- attributes(spec)
   }
   outSpec
 }
@@ -862,7 +908,12 @@ align.covariateSpecList <- function(spec, crs = NULL, xmin = NULL, xmax = NULL, 
     outSpec <- stats::setNames(lapply(X = 1:length(inspec), FUN = function(curIndx, spec, filenames, specargs) {
       curargs <- specargs
       curargs$filename <- filenames[curIndx]
+      if(!is.null(curargs$method)) {
+        curargs$method <- curargs$method[(curIndx - 1) %% length(curargs$method) + 1]
+      }
       curargs$spec <- spec[[curIndx]]
+      specdesc <- attr(curargs$spec, "metadata")$desc
+      message("Alignment of specification \"", ifelse(is.null(specdesc), paste("Index", curIndx), specdesc), "\" with output file ", curargs$filename)
       do.call("align.covariateSpec", curargs)
     }, spec = inspec, filenames = infilenames, specargs = inargs), names(inspec))
     outSpec <- do.call("createCovariateSpecList", outSpec)
