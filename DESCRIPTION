@@ -58,7 +58,8 @@ Imports:
     jsonlite,
     methods,
     parallelly,
-    rgbif
+    rgbif,
+    parsedate
 LazyData: true
 Depends: R (>= 4.3.0)
 Suggests: 

@@ -13,14 +13,30 @@
 #' \code{"ABSENT"}).
 #' @param densityCol A character vector containing the name of the column(s)
 #' containing the density data.
+#' @param timeCol A character vector containing the column(s) containing the
+#' information on the collection date/time.  This is assumed to take the format
+#' of the ISO 8601-1:2019 standard (see this
+#' [technical note](https://techdocs.gbif.org/en/data-processing/temporal-interpretation)
+#' for more information).  If \code{NULL} then no temporal information is
+#' processed.
 #' @param occurrenceOutColName A character scalar giving the name for the extra
 #' column that will be appended to the occurrence data that will store the
 #' combined occurrence information.
 #' @param densityOutColName A character scalar giving the name for the extra
 #' column that will be appended to the density data that will store the combined
 #' density information.
+#' @param timeOutColName A character vector giving the name for the extra
+#' column(s) that will be appended to each of the sorted data frames that will
+#' store the collection date and time (as a \code{POSIXct} vector) after
+#' processing the time stamps provided in \code{timeCol}.  If the information in
+#' \code{timeCol} represents a range of dates then, if \code{timeOutColName} is
+#' length 1. only the latter date is retained. If \code{timeOutColName} is
+#' length 2 then the start date/time is placed in the column given by the first
+#' element in the end date/time is placed in the column given by the second
+#' element.
 #'
-#' @return A list with the following elements:
+#' @return A list with class \code{classifiedOccupancyData} with the following
+#' elements:
 #' \describe{
 #'  \item{\code{presenceOnly}}{A data frame containing the rows that have been
 #'  classified as having data that only contains presence records with no
@@ -34,10 +50,15 @@
 #'  ("density data").  An extra column is appended to the data frame with a name
 #'  specified by \code{densityOutColName}.}
 #' }
+#' Each of the constituent data frames may also have extra columns appended to
+#' them containing processed collection date/time information depending on the
+#' specification given in the \code{timeOutColName} argument.
 #'
 #' @author Joseph D. Chipperfield, \email{joechip90@@googlemail.com}
+#' @seealso \code{\link[base]{as.POSIXct}}
 #' @export
-classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrenceStatusCol = "occurrenceStatus", densityCol = c("individualCount", "organismQuantity"), occurrenceOutColName = "occValues", densityOutColName = "densityValues") {
+classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrenceStatusCol = "occurrenceStatus", densityCol = c("individualCount", "organismQuantity"), timeCol = "eventDate", occurrenceOutColName = "occValues", densityOutColName = "densityValues", timeOutColName = paste("collectionTimestamp", c("start", "end"), sep = "_")) {
+  # Values that can be used to represent an absence in the collection data
   absenceVals <- c("ABSENT", "ABSENCE", "0", "FALSE")
   # Sanity check the occurrence data
   inOccData <- occData
@@ -70,6 +91,15 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
     warning("the following occurrence status column names were not found in the occurrence dataset (and will therefore be ignored): ", paste(inOccurrenceStatusCol[!occurrenceStatusColPres], collapse = ", "))
     inOccurrenceStatusCol <- inOccurrenceStatusCol[occurrenceStatusColPres]
   }
+  # Sanity check the collection date/time column
+  inTimeCol <- tryCatch(as.character(timeCol), error = function(err) {
+    stop("invalid entry for collection date/time column: ", err)
+  })
+  timeColPres <- hasCols(inTimeCol, inOccData)
+  if(any(!timeColPres)) {
+    warning("the following collection time column names were not found in the occurrence dataset (and will therefore be ignored): ", paste(inTimeCol[!timeColPres], collapse = ", "))
+    inTimeCol <- inTimeCol[timeColPres]
+  }
   # Sanity check the density column
   inDensityCol <- tryCatch(as.character(densityCol), error = function(err) {
     stop("invalid entry for the density column: ", err)
@@ -98,6 +128,17 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
   } else if(length(inDensityOutColName) > 1) {
     warning("density column output name has length greater than one: only the first element will be used")
     inDensityOutColName <- inDensityOutColName[1]
+  }
+  # Sanity check the collection time output column name
+  inTimeOutColName <- character()
+  if(length(timeCol) > 0) {
+    inTimeOutColName <- tryCatch(as.character(timeOutColName), error = function(err) {
+      stop("invalid entry for the collection date/time column output name: ", err)
+    })
+    if(length(inTimeOutColName) > 2) {
+      warning("collection date/time column output name has length greater than two: only the first two elements will be used")
+      inTimeOutColName <- inTimeOutColName[1:2]
+    }
   }
   # Initialise an output vector of data classification types
   dataType <- rep("presenceOnly", nrow(inOccData))
@@ -173,5 +214,6 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
   attr(outClassList, "occurrenceStatusCol") <- inOccurrenceStatusCol
   attr(outClassList, "densityCol") <- inDensityCol
   attr(outClassList, "outputColumns") <- stats::setNames(c(inOccurrenceOutColName, inDensityOutColName), c("occurrence", "density"))
+  class(outClassList) <- c("classifiedOccupancyData", class(outClassList))
   outClassList
 }

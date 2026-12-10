@@ -14,6 +14,7 @@ ECoMAP_bruBackbone <- function(components, occData, covarSpec = NULL, outloc, nu
         stop("error encountered processing the number of cores argument:", err)
       })
     }
+    inoptions$num.threads <- paste(inoptions$num.threads, collapse = ":")
   }
   # Helper function to sanity check model formulas
   formParam <- function(inA) {
