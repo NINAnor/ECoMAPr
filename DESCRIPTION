@@ -59,7 +59,7 @@ Imports:
     methods,
     parallelly,
     rgbif,
-    parsedate
+    iso8601
 LazyData: true
 Depends: R (>= 4.3.0)
 Suggests: 

@@ -131,13 +131,15 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
   }
   # Sanity check the collection time output column name
   inTimeOutColName <- character()
-  if(length(timeCol) > 0) {
+  if(length(inTimeCol) > 0) {
     inTimeOutColName <- tryCatch(as.character(timeOutColName), error = function(err) {
       stop("invalid entry for the collection date/time column output name: ", err)
     })
     if(length(inTimeOutColName) > 2) {
       warning("collection date/time column output name has length greater than two: only the first two elements will be used")
       inTimeOutColName <- inTimeOutColName[1:2]
+    } else if(length(inTimeOutColName) == 1) {
+      inTimeOutColName <- c(inTimeOutColName, NA)
     }
   }
   # Initialise an output vector of data classification types
@@ -146,7 +148,6 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
   datasetComb <- apply(X = as.matrix(as.data.frame(inOccData)[, inDatatsetIDCol, drop = FALSE]), FUN = paste, collapse = "", MARGIN = 1)
   occVal <- rep(NA, nrow(inOccData))
   if(length(inOccurrenceStatusCol) > 0 && length(inDatatsetIDCol) > 0) {
-    
     # Find the datasets that have at least one absence
     hasAbsence <- unique(datasetComb[apply(X = as.matrix(as.data.frame(inOccData)[, inOccurrenceStatusCol, drop = FALSE]), FUN = function(curRow, absenceVals) {
       any(toupper(as.character(curRow)) %in% absenceVals)
@@ -203,6 +204,51 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
       }
     }
   }
+  # Add in the timestamp information if it has been asked for
+  if(length(inTimeCol) > 0 && length(inTimeOutColName) > 0) {
+    importisodatetime <- function(instrings, inTimeOutColName) {
+      sapply(X = instrings, FUN = function(curstring, inTimeOutColName) {
+        outvals <- stats::setNames(as.character(c(NA, NA)), c(inTimeOutColName[1], ifelse(is.na(inTimeOutColName[2]), "unused", inTimeOutColName[2])))
+        if(!is.na(curstring)) {
+          # Retrieve the formatted date/time strings
+          formstrings <- sapply(X = strsplit(curstring, "/", fixed = TRUE)[[1]], FUN = function(curelement) {
+            outval <- NA
+            if(grepl("^T", curelement, perl = TRUE)) {
+              outval <- iso8601::iso8601totime(curelement)
+            } else if(grepl("T", curelement, perl = TRUE)) {
+              outval <- iso8601::iso8601todatetime(curelement)
+            } else {
+              outval <- iso8601::iso8601todate(curelement)
+            }
+            as.character(outval)
+          })
+          formstrings <- formstrings[!is.na(formstrings)]
+          if(length(formstrings) > 0) {
+            outvals[1] <- formstrings[1]
+            # If the user requests that the entire time interval is requested then add that information
+            if(!is.na(inTimeOutColName[2])) {
+              outvals[2] <- formstrings[length(formstrings)]
+            }
+          }
+        }
+        outvals
+      }, inTimeOutColName = inTimeOutColName)
+    }
+    timeColumns <- as.data.frame(t(apply(X = as.matrix(as.data.frame(inOccData)[, inTimeCol, drop = FALSE]), FUN = function(curRow, inTimeOutColName) {
+      # Import the date time information from the relevant column
+      curdatetimes <- importisodatetime(curRow, inTimeOutColName)
+      successIndeces <- which(apply(X = curdatetimes, FUN = function(curvals) { !is.na(curvals[1]) }, MARGIN = 2))
+      outVals <- stats::setNames(c(NA, NA), c(inTimeOutColName[1], ifelse(is.na(inTimeOutColName[2]), "unused", inTimeOutColName[2])))
+      if(length(successIndeces) > 0) {
+        outVals[1:2] <- curdatetimes[, successIndeces[1]]
+      }
+      outVals
+    }, MARGIN = 1, inTimeOutColName = inTimeOutColName)))
+    if(is.na(inTimeOutColName[2])) {
+      timeColumns <- timeColumns[, 1, drop = FALSE]
+    }
+    inOccData <- cbind(inOccData, timeColumns)
+  }
   # Split up the different data types into a list of data frames
   outClassList <- list(
     presenceOnly = inOccData[dataType == "presenceOnly", ],
@@ -214,6 +260,75 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
   attr(outClassList, "occurrenceStatusCol") <- inOccurrenceStatusCol
   attr(outClassList, "densityCol") <- inDensityCol
   attr(outClassList, "outputColumns") <- stats::setNames(c(inOccurrenceOutColName, inDensityOutColName), c("occurrence", "density"))
+  attr(outClassList, "timeCol") <- as.character(c(NA, NA))
+  if(length(inTimeCol) > 0 && length(inTimeOutColName) > 0) {
+    attr(outClassList, "timeCol") <- inTimeOutColName
+  }
   class(outClassList) <- c("classifiedOccupancyData", class(outClassList))
   outClassList
+}
+
+### 1.2 ==== Append Covariate Information ====
+#' @title Add Covariate Information to Occurrence Data
+#'
+#' @description Function to retrieve covariate information stored in geospatial
+#' rasters and append them to a spatially-referenced data set of occurrence
+#' records.
+#'
+#' @param occData An \code{sf} or \code{classifedOccupancyData} object
+#' containing the georeferenced occurrence data.
+#' @param covSpecList A \code{covariateSpecList} object (as created by
+#' \code{\link{createCovariateSpecList}}).
+#' @param timeCol A character vector containing the column containing the
+#' information on the collection date/time.  If \code{NULL} then \code{occData}
+#' is interrogated for a \code{timeCol} attribute instead and the values stored
+#' there are used instead.  If there is no \code{timeCol} attribute then there
+#' is no temporal matching of covariate layers and the value is taken from the
+#' most recently provided value instead.
+#'
+#' @return An \code{sf} or \code{classifiedOccupancyData} object (corresponding
+#' to the type that \code{occData} is) that has columns appended containing the
+#' values of the covariates.
+#'
+#' @author Joseph D. Chipperfield, \email{joechip90@@googlemail.com}
+#' @seealso \code{\link[base]{as.POSIXct}} \code{\link{createCovariateSpecList}}
+#' @export
+appendCovariateInformation <- function(occData, covSpecList, timeCol = NULL) {
+  # Sanity check the timeCol input
+  inTimeCol <- timeCol
+  if(is.null(inTimeCol)) {
+    inTimeCol <- attr(occData, "timeCol")
+  }
+  if(!is.null(inTimeCol)) {
+    inTimeCol <- tryCatch(as.character(inTimeCol), error = function(err) {
+      stop("error encountered processing the time column argument: ", err)
+    })
+    if(length(inTimeCol) <= 0) {
+      inTimeCol <- NULL
+    } else if(length(inTimeCol) > 1) {
+      inTimeCol <- inTimeCol[length(inTimeCol)]
+    }
+    if(is.na(inTimeCol)) {
+      inTimeCol <- NULL
+    }
+  }
+  # Sanity check the covariate specification list
+  inCovSpecList <- covSpecList
+  if(!inherits(inCovSpecList, "")) {
+    stop("invalid covariate specification list input")
+  }
+  # Function that processes an sf object
+  dataProcess <- function(occData, covSpecList, timeCol) {
+    # Sanity check the occurrence data
+    inOccData <- occData
+    if(inherits(inoccData, "sf")) {
+      inOccData <- tryCatch(sf::st_as_sf(inOccData), error = function(err) {
+        stop("error encountered processing the occupancy data: ", err)
+      })
+    }
+    # 
+    if(!is.null(timeCol)) {
+      
+    }
+  }
 }
