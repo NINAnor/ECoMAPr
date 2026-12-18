@@ -326,9 +326,20 @@ appendCovariateInformation <- function(occData, covSpecList, timeCol = NULL) {
         stop("error encountered processing the occupancy data: ", err)
       })
     }
-    # 
+    timeVals <- NULL
     if(!is.null(timeCol)) {
-      
+      #
     }
+    # Go through each of the covariate specification entries and retrieve
+    # the relevant index to draw information for each occurrence record
+    covTimeIndeces <- sapply(X = inCovSpecList, FUN = function(curCovSpec, inOccData, inTimeCol) {
+      # Sanity check the relevant element of the covariate specification
+      inCovSpec <- curCovSpec
+      if(!inherits(inCovSpec, "list")) {
+        inCovSpec <- as.list(inCovSpec)
+      }
+      outIndeces <- rep(length(inCovSpec), nrow(inOccData))
+      #
+    }, inOccData = inOccData, inTimeCol = inTimeCol)
   }
 }
