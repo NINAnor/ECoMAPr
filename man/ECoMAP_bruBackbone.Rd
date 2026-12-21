@@ -8,14 +8,44 @@ ECoMAP_bruBackbone(
   components,
   occData,
   covarSpec = NULL,
-  outloc,
-  numCores,
+  outloc = NULL,
+  numCores = NULL,
   ...,
   options = list(),
   .envir = parent.frame()
 )
 }
+\arguments{
+\item{components}{An inlabru model components formula or a list of components.}
+
+\item{occData}{An \code{sf} object containing occurrence data and a response
+column required by \code{components}.}
+
+\item{covarSpec}{An optional \code{covariateSpecList} whose values are appended
+to \code{occData} before fitting.}
+
+\item{outloc}{A directory in which to save the fitted model as
+\code{model.rds}. If \code{NULL}, no model file is written.}
+
+\item{numCores}{An optional integer vector controlling inlabru thread counts.}
+
+\item{...}{Additional arguments passed to \code{\link[inlabru]{bru}}. These
+can be observation models created with \code{inlabru::bru_obs()}, or the
+named arguments for a single observation model. Prebuilt observation models
+must contain their own data (or response data); \code{occData} is used for
+named formula/data calls.}
+
+\item{options}{A list of inlabru options. An explicitly supplied
+\code{num.threads} value takes precedence over \code{numCores}.}
+
+\item{.envir}{The environment used to evaluate model components.}
+}
+\value{
+The fitted \code{inlabru} model object.
+}
 \description{
 ECoMAP Version 1 uses the inlabru backbone to generate fitted
-model objects
+model objects. Covariate specifications are extracted at occurrence locations
+before fitting, and the fitted model can be saved as \code{model.rds} in
+\code{outloc}.
 }

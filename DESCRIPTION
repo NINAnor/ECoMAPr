@@ -48,11 +48,7 @@ Imports:
     terra,
     sf,
     ggplot2,
-    tidyterra,
-    fmesher,
     future,
-    INLA,
-    inlabru,
     taxize,
     gridExtra,
     jsonlite,
@@ -63,7 +59,13 @@ Imports:
 LazyData: true
 Depends: R (>= 4.3.0)
 Suggests: 
+    INLA,
+    inlabru,
+    fmesher,
+    tidyterra,
     knitr,
-    rmarkdown
+    rmarkdown,
+    testthat (>= 3.0.0)
 VignetteBuilder: knitr
+Config/testthat/edition: 3
 Config/roxygen2/version: 8.1.1
