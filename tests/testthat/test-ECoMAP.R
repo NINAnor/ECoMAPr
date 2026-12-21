@@ -48,6 +48,17 @@ test_that("backbone forwards named and prebuilt observation models", {
     likelihood1, likelihood2, options = noSolve
   )
   expect_s3_class(prebuiltFit, "bru")
+
+  covariates <- createCovariateSpecList(
+    elevation = specifyCovariate("synthetic.tif", desc = "elevation", units = "m")
+  )
+  expect_error(
+    ECoMAP_bruBackbone(
+      components = ~x + Intercept(1), occData = occurrences,
+      covarSpec = covariates, likelihood1, options = noSolve
+    ),
+    "cannot be combined with prebuilt observation models"
+  )
 })
 
 test_that("runSDM rejects unsafe group directory names before deletion", {

@@ -22,7 +22,8 @@ ECoMAP_bruBackbone(
 column required by \code{components}.}
 
 \item{covarSpec}{An optional \code{covariateSpecList} whose values are appended
-to \code{occData} before fitting.}
+to \code{occData} before fitting. It cannot be combined with prebuilt
+observation models; those models must already contain augmented data.}
 
 \item{outloc}{A directory in which to save the fitted model as
 \code{model.rds}. If \code{NULL}, no model file is written.}

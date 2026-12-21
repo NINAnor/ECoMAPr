@@ -10,7 +10,8 @@
 #' @param occData An \code{sf} object containing occurrence data and a response
 #' column required by \code{components}.
 #' @param covarSpec An optional \code{covariateSpecList} whose values are appended
-#' to \code{occData} before fitting.
+#' to \code{occData} before fitting. It cannot be combined with prebuilt
+#' observation models; those models must already contain augmented data.
 #' @param outloc A directory in which to save the fitted model as
 #' \code{model.rds}. If \code{NULL}, no model file is written.
 #' @param numCores An optional integer vector controlling inlabru thread counts.
@@ -78,16 +79,17 @@ ECoMAP_bruBackbone <- function(components, occData, covarSpec = NULL, outloc = N
   if(is.character(components) && length(components) == 1) {
     components <- formParam(components)
   }
+  extraArgs <- c(positionalModels, list(...))
+  hasObservationModel <- any(vapply(extraArgs, isObservationModel, logical(1)))
+  if(!is.null(covarSpec) && hasObservationModel) {
+    stop("covarSpec cannot be combined with prebuilt observation models; supply covariate-augmented data in those models")
+  }
   if(!is.null(covarSpec)) {
     occData <- appendCovariateInformation(occData, covarSpec)
   }
   if(!requireNamespace("inlabru", quietly = TRUE)) {
     stop("the 'inlabru' package is required to fit an ECoMAP backbone model")
   }
-  extraArgs <- c(positionalModels, list(...))
-  hasObservationModel <- any(vapply(extraArgs, function(arg) {
-    inherits(arg, "bru_obs") || inherits(arg, "bru_obs_list")
-  }, logical(1)))
   modelArgs <- c(list(
     components = components, options = inoptions, .envir = .envir
   ), extraArgs)
