@@ -142,69 +142,99 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
       inTimeOutColName <- c(inTimeOutColName, NA)
     }
   }
+  # Empty inputs need the same output schema without running row-wise apply()
+  # and timestamp parsers, which do not handle zero-row matrices consistently.
+  if(nrow(inOccData) == 0) {
+    if(length(inTimeCol) > 0 && length(inTimeOutColName) > 0) {
+      timeNames <- inTimeOutColName[!is.na(inTimeOutColName)]
+      inOccData[timeNames] <- rep(list(character()), length(timeNames))
+    }
+    outClassList <- list(
+      presenceOnly = inOccData[0, , drop = FALSE],
+      presenceAbsence = inOccData[0, , drop = FALSE],
+      density = inOccData[0, , drop = FALSE]
+    )
+    outClassList$presenceAbsence[[inOccurrenceOutColName]] <- logical()
+    outClassList$density[[inDensityOutColName]] <- numeric()
+    attr(outClassList, "datasetIDCol") <- inDatasetIDCol
+    attr(outClassList, "occurrenceStatusCol") <- inOccurrenceStatusCol
+    attr(outClassList, "densityCol") <- inDensityCol
+    attr(outClassList, "outputColumns") <- stats::setNames(c(inOccurrenceOutColName, inDensityOutColName), c("occurrence", "density"))
+    attr(outClassList, "timeCol") <- if(length(inTimeCol) > 0 && length(inTimeOutColName) > 0) inTimeOutColName else as.character(c(NA, NA))
+    class(outClassList) <- c("classifiedOccupancyData", class(outClassList))
+    return(outClassList)
+  }
   # Initialise an output vector of data classification types
   dataType <- rep("presenceOnly", nrow(inOccData))
-  # Combine the dataset ID columns to create a unique key
+  # Combine the dataset ID columns to create a unique key. If no ID column is
+  # available, treat the input as one dataset rather than silently ignoring all
+  # occurrence-status and density information.
   if(length(inDatasetIDCol) > 0) {
-    datasetComb <- apply(X = as.matrix(as.data.frame(inOccData)[, inDatasetIDCol, drop = FALSE]), FUN = paste, collapse = "", MARGIN = 1)
+    datasetComb <- apply(X = as.matrix(as.data.frame(inOccData)[, inDatasetIDCol, drop = FALSE]), FUN = paste, collapse = "\r", MARGIN = 1)
   } else {
     datasetComb <- rep("", nrow(inOccData))
   }
   occVal <- rep(NA, nrow(inOccData))
+  statusOccVal <- rep(NA, nrow(inOccData))
   if(length(inOccurrenceStatusCol) > 0) {
-    # Find the datasets that have at least one absence
-    hasAbsence <- unique(datasetComb[apply(X = as.matrix(as.data.frame(inOccData)[, inOccurrenceStatusCol, drop = FALSE]), FUN = function(curRow, absenceVals) {
-      any(toupper(as.character(curRow)) %in% absenceVals)
-    }, absenceVals = absenceVals, MARGIN = 1)])
+    statusData <- as.data.frame(inOccData)[, inOccurrenceStatusCol, drop = FALSE]
+    statusMatrix <- toupper(as.character(as.matrix(statusData)))
+    dim(statusMatrix) <- dim(statusData)
+    isAbsence <- !is.na(statusMatrix) & statusMatrix %in% absenceVals
+    isPresence <- !is.na(statusMatrix) & !(statusMatrix %in% absenceVals)
+    # An absence anywhere in a dataset makes the whole dataset presence/absence
+    # data. Missing statuses are not treated as presences.
+    rowHasAbsence <- apply(isAbsence, MARGIN = 1, FUN = any)
+    hasAbsence <- unique(datasetComb[rowHasAbsence])
     presAbsElement <- datasetComb %in% hasAbsence
     dataType[presAbsElement] <- "presenceAbsence"
-    # Check the relevant columns for presence/absence information
-    occVal <- apply(X = as.matrix(as.data.frame(inOccData)[, inOccurrenceStatusCol, drop = FALSE]), FUN = function(curRow, absenceVals) {
-      any(!(toupper(as.character(curRow)) %in% absenceVals))
-    }, absenceVals = absenceVals, MARGIN = 1)
+    statusOccVal <- apply(isPresence, MARGIN = 1, FUN = any)
+    statusOccVal[rowSums(!is.na(statusMatrix)) == 0] <- NA
+    occVal <- statusOccVal
     occVal[!presAbsElement] <- NA
   }
-  densVal <- rep(NA, nrow(inOccData))
+  densVal <- rep(NA_real_, nrow(inOccData))
   if(length(inDensityCol) > 0) {
-    # Perform an initial classification based on the presence of density information in the appropriate columns
-    # Check the relevant columns for density information
-    densVal <- apply(X = as.matrix(as.data.frame(inOccData)[, inDensityCol, drop = FALSE]), FUN = function(curRow) {
-      inRow <- as.numeric(curRow)
-      indsHas <- which(!is.na(inRow))
-      if(length(indsHas) <= 0) {
-        indsHas <- NA
-      } else {
-        indsHas <- inRow[indsHas[1]]
-      }
-      indsHas
-    }, MARGIN = 1)
+    # Use the first available numeric density value for each record.
+    densityData <- as.data.frame(inOccData)[, inDensityCol, drop = FALSE]
+    densVal <- apply(densityData, MARGIN = 1, FUN = function(curRow) {
+      inRow <- suppressWarnings(as.numeric(as.character(curRow)))
+      inRow <- inRow[!is.na(inRow)]
+      if(length(inRow) == 0) NA_real_ else inRow[1]
+    })
     dataType[!is.na(densVal)] <- "density"
-    # Revise the classification based on the nature of the density information
     # If a dataset only has 0 or 1 for the density values then the dataset is
-    # probably presence/absence data
+    # probably presence/absence data. Missing density values do not prevent
+    # classification of the other records in that dataset.
     for(curDataSet in unique(datasetComb[dataType == "density"])) {
       isCurDataSet <- datasetComb == curDataSet
-      if(all(densVal[isCurDataSet] %in% 0:1)) {
-        occVal[isCurDataSet] <- as.logical(densVal[isCurDataSet])
+      currentDensity <- densVal[isCurDataSet]
+      knownDensity <- currentDensity[!is.na(currentDensity)]
+      if(length(knownDensity) > 0 && all(knownDensity %in% 0:1)) {
+        binaryRows <- isCurDataSet & !is.na(densVal)
+        statusFallbackRows <- isCurDataSet & is.na(densVal) & !is.na(statusOccVal)
+        occVal[binaryRows] <- as.logical(densVal[binaryRows])
+        occVal[statusFallbackRows] <- statusOccVal[statusFallbackRows]
         densVal[isCurDataSet] <- NA
         dataType[isCurDataSet] <- "presenceAbsence"
       }
     }
   }
-  if(length(inOccurrenceStatusCol) > 0) {
-    # Revisit the presence/absence datasets and check for edge cases
+  if(any(dataType == "presenceAbsence")) {
+    # Revisit all presence/absence datasets, including binary density-only data.
     for(curDataSet in unique(datasetComb[dataType == "presenceAbsence"])) {
       isCurDataSet <- datasetComb == curDataSet
-      if(all(occVal[isCurDataSet])) {
-        # If every record in the dataset is a presence then reclassify dataset as
-        # a "presence only" dataset
-        occVal[isCurDataSet] <- NA
-        dataType[isCurDataSet] <- "presenceOnly"
-      } else if(all(!occVal[isCurDataSet])) {
-        # If every record in the dataset is an absence then reclassify the dataset as
-        # an "unknown" dataset type - and won't be used.
-        occVal[isCurDataSet] <- NA
-        dataType[isCurDataSet] <- "unknown"
+      currentOcc <- occVal[isCurDataSet]
+      # Do not make a presence-only or absence-only decision while any response
+      # in the dataset is unknown.
+      if(all(!is.na(currentOcc))) {
+        if(all(currentOcc)) {
+          occVal[isCurDataSet] <- NA
+          dataType[isCurDataSet] <- "presenceOnly"
+        } else if(all(!currentOcc)) {
+          occVal[isCurDataSet] <- NA
+          dataType[isCurDataSet] <- "unknown"
+        }
       }
     }
   }
@@ -228,10 +258,13 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
           })
           formstrings <- formstrings[!is.na(formstrings)]
           if(length(formstrings) > 0) {
-            outvals[1] <- formstrings[1]
-            # If the user requests that the entire time interval is requested then add that information
+            # With one output column retain the end of the interval, as
+            # documented; with two columns retain both endpoints.
             if(!is.na(inTimeOutColName[2])) {
+              outvals[1] <- formstrings[1]
               outvals[2] <- formstrings[length(formstrings)]
+            } else {
+              outvals[1] <- formstrings[length(formstrings)]
             }
           }
         }
@@ -255,9 +288,9 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
   }
   # Split up the different data types into a list of data frames
   outClassList <- list(
-    presenceOnly = inOccData[dataType == "presenceOnly", ],
-    presenceAbsence = inOccData[dataType == "presenceAbsence",] ,
-    density = inOccData[dataType == "density", ])
+    presenceOnly = inOccData[dataType == "presenceOnly", , drop = FALSE],
+    presenceAbsence = inOccData[dataType == "presenceAbsence", , drop = FALSE],
+    density = inOccData[dataType == "density", , drop = FALSE])
   outClassList$presenceAbsence[[inOccurrenceOutColName]] <- occVal[dataType == "presenceAbsence"]
   outClassList$density[[inDensityOutColName]] <- densVal[dataType == "density"]
   attr(outClassList, "datasetIDCol") <- inDatasetIDCol
