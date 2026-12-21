@@ -74,13 +74,13 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
     }, inData = inData)
   }
   # Sanity check the dataset ID column
-  inDatatsetIDCol <- tryCatch(as.character(datasetIDCol), error = function(err) {
+  inDatasetIDCol <- tryCatch(as.character(datasetIDCol), error = function(err) {
     stop("invalid entry for the dataset ID column: ", err)
   })
-  datasetColPres <- hasCols(inDatatsetIDCol, inOccData)
+  datasetColPres <- hasCols(inDatasetIDCol, inOccData)
   if(any(!datasetColPres)) {
-    warning("the following dataset ID column names were not  found in the occurrence dataset (and will therefore be ignored): ", paste(inDatatsetIDCol[!datasetColPres], collapse = ", "))
-    inDatasetIDCol <- inDatatsetIDCol[datasetColPres]
+    warning("the following dataset ID column names were not  found in the occurrence dataset (and will therefore be ignored): ", paste(inDatasetIDCol[!datasetColPres], collapse = ", "))
+    inDatasetIDCol <- inDatasetIDCol[datasetColPres]
   }
   # Sanity check the occurrence status column
   inOccurrenceStatusCol <- tryCatch(as.character(occurrenceStatusCol), error = function(err) {
@@ -145,9 +145,13 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
   # Initialise an output vector of data classification types
   dataType <- rep("presenceOnly", nrow(inOccData))
   # Combine the dataset ID columns to create a unique key
-  datasetComb <- apply(X = as.matrix(as.data.frame(inOccData)[, inDatatsetIDCol, drop = FALSE]), FUN = paste, collapse = "", MARGIN = 1)
+  if(length(inDatasetIDCol) > 0) {
+    datasetComb <- apply(X = as.matrix(as.data.frame(inOccData)[, inDatasetIDCol, drop = FALSE]), FUN = paste, collapse = "", MARGIN = 1)
+  } else {
+    datasetComb <- rep("", nrow(inOccData))
+  }
   occVal <- rep(NA, nrow(inOccData))
-  if(length(inOccurrenceStatusCol) > 0 && length(inDatatsetIDCol) > 0) {
+  if(length(inOccurrenceStatusCol) > 0) {
     # Find the datasets that have at least one absence
     hasAbsence <- unique(datasetComb[apply(X = as.matrix(as.data.frame(inOccData)[, inOccurrenceStatusCol, drop = FALSE]), FUN = function(curRow, absenceVals) {
       any(toupper(as.character(curRow)) %in% absenceVals)
@@ -161,7 +165,7 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
     occVal[!presAbsElement] <- NA
   }
   densVal <- rep(NA, nrow(inOccData))
-  if(length(inDensityCol) > 0 && length(inDatatsetIDCol) > 0) {
+  if(length(inDensityCol) > 0) {
     # Perform an initial classification based on the presence of density information in the appropriate columns
     # Check the relevant columns for density information
     densVal <- apply(X = as.matrix(as.data.frame(inOccData)[, inDensityCol, drop = FALSE]), FUN = function(curRow) {
@@ -187,7 +191,7 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
       }
     }
   }
-  if(length(inOccurrenceStatusCol) > 0 && length(inDatatsetIDCol) > 0) {
+  if(length(inOccurrenceStatusCol) > 0) {
     # Revisit the presence/absence datasets and check for edge cases
     for(curDataSet in unique(datasetComb[dataType == "presenceAbsence"])) {
       isCurDataSet <- datasetComb == curDataSet
@@ -256,7 +260,7 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
     density = inOccData[dataType == "density", ])
   outClassList$presenceAbsence[[inOccurrenceOutColName]] <- occVal[dataType == "presenceAbsence"]
   outClassList$density[[inDensityOutColName]] <- densVal[dataType == "density"]
-  attr(outClassList, "datasetIDCol") <- inDatatsetIDCol
+  attr(outClassList, "datasetIDCol") <- inDatasetIDCol
   attr(outClassList, "occurrenceStatusCol") <- inOccurrenceStatusCol
   attr(outClassList, "densityCol") <- inDensityCol
   attr(outClassList, "outputColumns") <- stats::setNames(c(inOccurrenceOutColName, inDensityOutColName), c("occurrence", "density"))
