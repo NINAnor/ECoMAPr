@@ -10,8 +10,10 @@
 #' @param occData An \code{sf} object containing occurrence data and a response
 #' column required by \code{components}.
 #' @param covarSpec An optional \code{covariateSpecList} whose values are appended
-#' to \code{occData} before fitting. It cannot be combined with prebuilt
-#' observation models; those models must already contain augmented data.
+#' to the effective modelling data before fitting. This is \code{occData}, or an
+#' explicit \code{data} argument supplied through \code{...}. It cannot be
+#' combined with prebuilt observation models; those models must already contain
+#' augmented data.
 #' @param outloc A directory in which to save the fitted model as
 #' \code{model.rds}. If \code{NULL}, no model file is written.
 #' @param numCores An optional integer vector controlling inlabru thread counts.
@@ -84,21 +86,25 @@ ECoMAP_bruBackbone <- function(components, occData, covarSpec = NULL, outloc = N
   if(!is.null(covarSpec) && hasObservationModel) {
     stop("covarSpec cannot be combined with prebuilt observation models; supply covariate-augmented data in those models")
   }
-  if(!is.null(covarSpec)) {
-    occData <- appendCovariateInformation(occData, covarSpec)
-  }
   if(!requireNamespace("inlabru", quietly = TRUE)) {
     stop("the 'inlabru' package is required to fit an ECoMAP backbone model")
+  }
+  # `bru()` uses either backwards-compatible named observation arguments or
+  # prebuilt bru_obs objects, but not a mixture of the two. Do not add or modify
+  # `data` when prebuilt observation models are supplied; they already contain it.
+  if(!hasObservationModel) {
+    if(is.null(extraArgs$data)) {
+      extraArgs$data <- occData
+    }
+    if(!is.null(covarSpec)) {
+      # Apply the specification to the data actually used by bru(), including
+      # an explicit data argument supplied through `...`.
+      extraArgs$data <- appendCovariateInformation(extraArgs$data, covarSpec)
+    }
   }
   modelArgs <- c(list(
     components = components, options = inoptions, .envir = .envir
   ), extraArgs)
-  # `bru()` uses either backwards-compatible named observation arguments or
-  # prebuilt bru_obs objects, but not a mixture of the two. Do not add `data`
-  # when prebuilt observation models are supplied; they already contain it.
-  if(!hasObservationModel && is.null(extraArgs$data)) {
-    modelArgs$data <- occData
-  }
   model <- do.call(inlabru::bru, modelArgs)
   if(!is.null(outloc)) {
     if(!dir.exists(outloc) && !dir.create(outloc, recursive = TRUE)) {
