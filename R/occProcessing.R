@@ -412,6 +412,19 @@ appendCovariateInformation <- function(occData, covSpecList, timeCol = NULL) {
     )
     as.data.frame(values)
   }
+  occurrenceDates <- function(data, column) {
+    if(is.null(column)) {
+      return(rep(as.Date(NA), nrow(data)))
+    }
+    values <- data[[column]]
+    if(inherits(values, "POSIXct") || inherits(values, "Date")) {
+      return(as.Date(values))
+    }
+    tryCatch(as.Date(as.character(values)), error = function(err) {
+      rep(as.Date(NA), nrow(data))
+    })
+  }
+
   outData <- occData
   coordinates <- asXY(sf::st_coordinates(occData))
   specNames <- names(covSpecList)
@@ -443,9 +456,35 @@ appendCovariateInformation <- function(occData, covSpecList, timeCol = NULL) {
       # Use the latest date, with input order only breaking date ties.
       latestLayer <- order(layerDates, seq_along(layerDates))[length(layerDates)]
     }
-    # Use the latest dated layer when dates are available, or the last
-    # supplied layer otherwise.
-    values <- extractLayer(layers[[latestLayer]], coordinates)
+    canMatchTime <- !is.null(inTimeCol) && length(layers) > 1 &&
+      !anyNA(layerDates) && any(!is.na(occurrenceDates(outData, inTimeCol)))
+
+    if(canMatchTime) {
+      # Select the most recent layer not later than each occurrence.  Before
+      # the first layer date, use the earliest available layer. Sorting here
+      # makes the result independent of the order of the input filenames.
+      occurrenceDate <- occurrenceDates(outData, inTimeCol)
+      layerOrder <- order(layerDates, seq_along(layerDates))
+      sortedDates <- layerDates[layerOrder]
+      selectedLayers <- vapply(seq_len(nrow(outData)), function(rowIndex) {
+        if(is.na(occurrenceDate[rowIndex])) {
+          return(latestLayer)
+        }
+        interval <- findInterval(as.numeric(occurrenceDate[rowIndex]), sortedDates)
+        if(interval == 0) interval <- 1
+        layerOrder[interval]
+      }, integer(1))
+      layerValues <- lapply(layers, extractLayer, coordinates = coordinates)
+      values <- layerValues[[1]][seq_len(nrow(outData)), , drop = FALSE]
+      for(rowIndex in seq_len(nrow(outData))) {
+        values[rowIndex, ] <- layerValues[[selectedLayers[rowIndex]]][rowIndex, ]
+      }
+    } else {
+      # Without timestamps, use the latest dated layer when dates are
+      # available, or the last supplied layer otherwise. This also avoids
+      # reading all time slices.
+      values <- extractLayer(layers[[latestLayer]], coordinates)
+    }
 
     if(is.null(specNames) || is.na(specNames[specIndex]) || specNames[specIndex] == "") {
       metadataDescription <- attr(spec, "metadata")$desc

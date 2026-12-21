@@ -7,23 +7,23 @@
 appendCovariateInformation(occData, covSpecList, timeCol = NULL)
 }
 \arguments{
-\item{occData}{An \code{sf} or \code{classifedOccupancyData} object
-containing the georeferenced occurrence data.}
+\item{occData}{An \code{sf} object containing georeferenced occurrence
+points, or a \code{classifiedOccupancyData} object containing such points in
+each of its data-type components.}
 
 \item{covSpecList}{A \code{covariateSpecList} object (as created by
 \code{\link{createCovariateSpecList}}).}
 
-\item{timeCol}{A character vector containing the column containing the
-information on the collection date/time.  If \code{NULL} then \code{occData}
-is interrogated for a \code{timeCol} attribute instead and the values stored
-there are used instead.  If there is no \code{timeCol} attribute then there
-is no temporal matching of covariate layers and the value is taken from the
-most recently provided value instead.}
+\item{timeCol}{A character scalar containing the column with collection
+date/time information. If \code{NULL}, the \code{timeCol} attribute is used.
+For dated covariate specifications, the most recent layer not later than each
+occurrence is selected. Without temporal matching, the latest dated layer
+(or the last supplied layer when dates are unavailable) is used.}
 }
 \value{
 An \code{sf} or \code{classifiedOccupancyData} object (corresponding
-to the type that \code{occData} is) that has columns appended containing the
-values of the covariates.
+to the type that \code{occData} is) with one or more columns appended for the
+extracted covariate values.
 }
 \description{
 Function to retrieve covariate information stored in geospatial
