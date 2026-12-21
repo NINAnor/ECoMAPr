@@ -63,13 +63,15 @@ test_that("dated covariate layers are selected by occurrence time", {
     desc = "elevation", units = "m"
   )
   points <- sf::st_as_sf(
-    data.frame(x = 1, y = 1, date = c("2020-06-01", "2022-01-01")),
+    data.frame(x = 1, y = 1, date = c("not-a-date", "2020-06-01", "2022-01-01")),
     coords = c("x", "y"), crs = "EPSG:4326"
   )
   augmented <- appendCovariateInformation(
     points, createCovariateSpecList(elevation = specification), timeCol = "date"
   )
-  expect_equal(augmented$elevation, c(4, 14))
+  # Invalid or missing dates use the latest layer; valid historical dates must
+  # still select the earlier layer rather than being masked by one bad value.
+  expect_equal(augmented$elevation, c(14, 4, 14))
 })
 
 test_that("classification does not require a dataset ID column", {
@@ -141,6 +143,46 @@ test_that("dated layers are selected by date rather than input order", {
     points, createCovariateSpecList(elevation = specification), timeCol = "date"
   )
   expect_equal(augmented$elevation, c(14, 4))
+})
+
+test_that("single timestamp outputs and pre-first-layer dates are handled", {
+  filenames <- c(tempfile(fileext = ".tif"), tempfile(fileext = ".tif"))
+  on.exit(unlink(filenames), add = TRUE)
+  for(index in seq_along(filenames)) {
+    raster <- terra::rast(
+      nrows = 2, ncols = 2, nlyrs = 1,
+      xmin = 0, xmax = 2, ymin = 0, ymax = 2,
+      crs = "EPSG:4326", names = "elevation"
+    )
+    terra::values(raster) <- (index - 1) * 10 + 1:4
+    terra::writeRaster(raster, filenames[index])
+  }
+  specification <- specifyCovariate(
+    filenames, lyrDate = c("2020-01-01", "2021-01-01"),
+    desc = "elevation", units = "m"
+  )
+  occurrences <- data.frame(
+    datasetKey = "synthetic",
+    occurrenceStatus = c("PRESENT", "ABSENT", "PRESENT"),
+    x = 1, y = 1,
+    individualCount = NA_real_, organismQuantity = NA_real_,
+    eventDate = c("2020-06-01", "2022-01-01", "2019-01-01")
+  )
+  points <- sf::st_as_sf(occurrences, coords = c("x", "y"), crs = "EPSG:4326")
+  classified <- classifyOccDataType(points, timeOutColName = "collectionTimestamp")
+  augmented <- appendCovariateInformation(
+    classified, createCovariateSpecList(elevation = specification)
+  )
+  expect_equal(augmented$presenceAbsence$elevation, c(4, 14, NA))
+
+  singleLayer <- specifyCovariate(
+    filenames[1], lyrDate = "2020-01-01", desc = "elevation", units = "m"
+  )
+  singleLayerAugmented <- appendCovariateInformation(
+    points[3, ], createCovariateSpecList(elevation = singleLayer),
+    timeCol = "eventDate"
+  )
+  expect_true(is.na(singleLayerAugmented$elevation))
 })
 
 test_that("binary densities retain known occurrence statuses", {

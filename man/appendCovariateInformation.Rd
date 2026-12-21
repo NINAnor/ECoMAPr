@@ -17,7 +17,8 @@ each of its data-type components.}
 \item{timeCol}{A character scalar containing the column with collection
 date/time information. If \code{NULL}, the \code{timeCol} attribute is used.
 For dated covariate specifications, the most recent layer not later than each
-occurrence is selected. Without temporal matching, the latest dated layer
+occurrence is selected. Occurrences before the first layer receive missing
+covariate values. Without temporal matching, the latest dated layer
 (or the last supplied layer when dates are unavailable) is used.}
 }
 \value{

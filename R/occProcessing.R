@@ -320,7 +320,8 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
 #' @param timeCol A character scalar containing the column with collection
 #' date/time information. If \code{NULL}, the \code{timeCol} attribute is used.
 #' For dated covariate specifications, the most recent layer not later than each
-#' occurrence is selected. Without temporal matching, the latest dated layer
+#' occurrence is selected. Occurrences before the first layer receive missing
+#' covariate values. Without temporal matching, the latest dated layer
 #' (or the last supplied layer when dates are unavailable) is used.
 #'
 #' @return An \code{sf} or \code{classifiedOccupancyData} object (corresponding
@@ -343,11 +344,12 @@ appendCovariateInformation <- function(occData, covSpecList, timeCol = NULL) {
     inTimeCol <- tryCatch(as.character(inTimeCol), error = function(err) {
       stop("error encountered processing the time column argument: ", err)
     })
-    if(length(inTimeCol) <= 0 || is.na(inTimeCol[length(inTimeCol)])) {
+    inTimeCol <- inTimeCol[!is.na(inTimeCol)]
+    if(length(inTimeCol) <= 0) {
       inTimeCol <- NULL
     } else {
-      # When start and end columns are supplied, the end timestamp is the
-      # conservative choice for selecting a covariate layer.
+      # When start and end columns are supplied, use the last available
+      # timestamp (the end timestamp for a two-column specification).
       inTimeCol <- inTimeCol[length(inTimeCol)]
     }
   }
@@ -420,9 +422,17 @@ appendCovariateInformation <- function(occData, covSpecList, timeCol = NULL) {
     if(inherits(values, "POSIXct") || inherits(values, "Date")) {
       return(as.Date(values))
     }
-    tryCatch(as.Date(as.character(values)), error = function(err) {
-      rep(as.Date(NA), nrow(data))
-    })
+    parsedDates <- rep(as.Date(NA), length(values))
+    for(index in seq_along(values)) {
+      if(is.na(values[index])) {
+        next
+      }
+      parsedDates[index] <- tryCatch(
+        as.Date(as.character(values[index])),
+        error = function(err) as.Date(NA)
+      )
+    }
+    parsedDates
   }
 
   outData <- occData
@@ -456,13 +466,13 @@ appendCovariateInformation <- function(occData, covSpecList, timeCol = NULL) {
       # Use the latest date, with input order only breaking date ties.
       latestLayer <- order(layerDates, seq_along(layerDates))[length(layerDates)]
     }
-    canMatchTime <- !is.null(inTimeCol) && length(layers) > 1 &&
-      !anyNA(layerDates) && any(!is.na(occurrenceDates(outData, inTimeCol)))
+    canMatchTime <- !is.null(inTimeCol) && !anyNA(layerDates) &&
+      any(!is.na(occurrenceDates(outData, inTimeCol)))
 
     if(canMatchTime) {
-      # Select the most recent layer not later than each occurrence.  Before
-      # the first layer date, use the earliest available layer. Sorting here
-      # makes the result independent of the order of the input filenames.
+      # Select the most recent layer not later than each occurrence. Occurrences
+      # before the first layer have no eligible layer and receive missing values.
+      # Sorting here makes the result independent of the input filename order.
       occurrenceDate <- occurrenceDates(outData, inTimeCol)
       layerOrder <- order(layerDates, seq_along(layerDates))
       sortedDates <- layerDates[layerOrder]
@@ -471,13 +481,19 @@ appendCovariateInformation <- function(occData, covSpecList, timeCol = NULL) {
           return(latestLayer)
         }
         interval <- findInterval(as.numeric(occurrenceDate[rowIndex]), sortedDates)
-        if(interval == 0) interval <- 1
+        if(interval == 0) {
+          return(NA_integer_)
+        }
         layerOrder[interval]
       }, integer(1))
       layerValues <- lapply(layers, extractLayer, coordinates = coordinates)
       values <- layerValues[[1]][seq_len(nrow(outData)), , drop = FALSE]
       for(rowIndex in seq_len(nrow(outData))) {
-        values[rowIndex, ] <- layerValues[[selectedLayers[rowIndex]]][rowIndex, ]
+        if(is.na(selectedLayers[rowIndex])) {
+          values[rowIndex, ] <- NA
+        } else {
+          values[rowIndex, ] <- layerValues[[selectedLayers[rowIndex]]][rowIndex, ]
+        }
       }
     } else {
       # Without timestamps, use the latest dated layer when dates are
