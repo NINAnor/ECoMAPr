@@ -343,43 +343,128 @@ appendCovariateInformation <- function(occData, covSpecList, timeCol = NULL) {
     inTimeCol <- tryCatch(as.character(inTimeCol), error = function(err) {
       stop("error encountered processing the time column argument: ", err)
     })
-    if(length(inTimeCol) <= 0) {
+    if(length(inTimeCol) <= 0 || is.na(inTimeCol[length(inTimeCol)])) {
       inTimeCol <- NULL
-    } else if(length(inTimeCol) > 1) {
+    } else {
+      # When start and end columns are supplied, the end timestamp is the
+      # conservative choice for selecting a covariate layer.
       inTimeCol <- inTimeCol[length(inTimeCol)]
     }
-    if(is.na(inTimeCol)) {
-      inTimeCol <- NULL
-    }
   }
-  # Sanity check the covariate specification list
-  inCovSpecList <- covSpecList
-  if(!inherits(inCovSpecList, "")) {
-    stop("invalid covariate specification list input")
-  }
-  # Function that processes an sf object
-  dataProcess <- function(occData, covSpecList, timeCol) {
-    # Sanity check the occurrence data
-    inOccData <- occData
-    if(inherits(inoccData, "sf")) {
-      inOccData <- tryCatch(sf::st_as_sf(inOccData), error = function(err) {
-        stop("error encountered processing the occupancy data: ", err)
-      })
-    }
-    timeVals <- NULL
-    if(!is.null(timeCol)) {
-      #
-    }
-    # Go through each of the covariate specification entries and retrieve
-    # the relevant index to draw information for each occurrence record
-    covTimeIndeces <- sapply(X = inCovSpecList, FUN = function(curCovSpec, inOccData, inTimeCol) {
-      # Sanity check the relevant element of the covariate specification
-      inCovSpec <- curCovSpec
-      if(!inherits(inCovSpec, "list")) {
-        inCovSpec <- as.list(inCovSpec)
+
+  # A classified occurrence object contains one data frame per data type.
+  # Process each component while retaining the class and metadata of the list.
+  if(inherits(occData, "classifiedOccupancyData")) {
+    outClass <- occData
+    for(component in names(outClass)) {
+      if(inherits(outClass[[component]], "data.frame")) {
+        outClass[[component]] <- appendCovariateInformation(
+          outClass[[component]], covSpecList, timeCol = inTimeCol
+        )
       }
-      outIndeces <- rep(length(inCovSpec), nrow(inOccData))
-      #
-    }, inOccData = inOccData, inTimeCol = inTimeCol)
+    }
+    return(outClass)
   }
+  if(!inherits(occData, "sf")) {
+    stop("occurrence data must be an sf object or classifiedOccupancyData containing sf objects")
+  }
+  if(!inherits(covSpecList, "list") || length(covSpecList) == 0) {
+    return(occData)
+  }
+  if(!is.null(inTimeCol) && !inTimeCol %in% names(occData)) {
+    warning("time column '", inTimeCol, "' was not found; using the latest covariate layer")
+    inTimeCol <- NULL
+  }
+
+  # Extract coordinates in the raster CRS.  This is done separately for each
+  # layer because a covariate specification can contain layers in different
+  # projections.
+  occurrenceCRS <- sf::st_crs(occData)
+  asXY <- function(coordinates) {
+    if(length(dim(coordinates)) != 2 || ncol(coordinates) < 2) {
+      stop("occurrence data must contain two-dimensional point coordinates")
+    }
+    # Empty sf coordinate matrices can have no dimnames. Select by position and
+    # restore the names needed by sf::st_as_sf() below.
+    out <- coordinates[, 1:2, drop = FALSE]
+    colnames(out) <- c("X", "Y")
+    out
+  }
+  coordinatesFor <- function(rast, coordinates) {
+    rasterCRS <- sf::st_crs(terra::crs(rast))
+    if(!is.na(occurrenceCRS) && !is.na(rasterCRS) && occurrenceCRS != rasterCRS) {
+      points <- sf::st_as_sf(
+        as.data.frame(coordinates), coords = c("X", "Y"), crs = occurrenceCRS
+      )
+      points <- sf::st_transform(points, rasterCRS)
+      coordinates <- asXY(sf::st_coordinates(points))
+    }
+    coordinates
+  }
+  extractLayer <- function(rast, coordinates) {
+    if(nrow(coordinates) == 0) {
+      values <- as.data.frame(rep(list(logical()), terra::nlyr(rast)))
+      names(values) <- terra::names(rast)
+      return(values)
+    }
+    values <- terra::extract(
+      rast, coordinatesFor(rast, coordinates)
+    )
+    as.data.frame(values)
+  }
+  outData <- occData
+  coordinates <- asXY(sf::st_coordinates(occData))
+  specNames <- names(covSpecList)
+  for(specIndex in seq_along(covSpecList)) {
+    spec <- covSpecList[[specIndex]]
+    if(!inherits(spec, "covariateSpec")) {
+      stop("each covariate specification list element must be a covariateSpec")
+    }
+    if(length(spec) == 0) {
+      stop("covariate specifications must contain at least one layer")
+    }
+    layerEnv <- environment()
+    layers <- lapply(spec, function(layerCall) {
+      eval(layerCall, envir = layerEnv)
+    })
+    if(any(!vapply(layers, inherits, logical(1), what = "SpatRaster"))) {
+      stop("each covariate layer must evaluate to a SpatRaster")
+    }
+
+    layerDates <- vapply(layers, function(rast) {
+      layerDate <- attr(rast, "lyrdate")
+      if(is.null(layerDate)) {
+        return(NA_real_)
+      }
+      as.numeric(tryCatch(as.Date(layerDate), error = function(err) as.Date(NA)))
+    }, numeric(1))
+    latestLayer <- length(layers)
+    if(!anyNA(layerDates)) {
+      # Use the latest date, with input order only breaking date ties.
+      latestLayer <- order(layerDates, seq_along(layerDates))[length(layerDates)]
+    }
+    # Use the latest dated layer when dates are available, or the last
+    # supplied layer otherwise.
+    values <- extractLayer(layers[[latestLayer]], coordinates)
+
+    if(is.null(specNames) || is.na(specNames[specIndex]) || specNames[specIndex] == "") {
+      metadataDescription <- attr(spec, "metadata")$desc
+      baseName <- if(!is.null(metadataDescription)) metadataDescription else paste0("covariate", specIndex)
+    } else {
+      baseName <- specNames[specIndex]
+    }
+    valueNames <- names(values)
+    if(length(valueNames) == 1) {
+      valueNames <- baseName
+    } else {
+      valueNames <- paste(baseName, valueNames, sep = "_")
+    }
+    valueNames <- make.unique(c(names(outData), valueNames))
+    valueNames <- valueNames[(length(names(outData)) + 1):length(valueNames)]
+    names(values) <- valueNames
+    for(valueName in valueNames) {
+      outData[[valueName]] <- values[[valueName]]
+    }
+  }
+  outData
 }
