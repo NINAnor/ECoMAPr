@@ -21,7 +21,7 @@ Authors@R: c(
   person(
     given = "Adam", family = "Klimes",
     role = c("aut"),
-    email = "adamklimes3@gmail.com"
+    email = "adam.klimes@ibot.cas.cz"
   ),
   person(
     given = "Liv Guri", family = "Velle",
@@ -38,7 +38,7 @@ Authors@R: c(
     role = c("aut"),
     email = "joachim.topper@nina.no"
   ))
-Maintainer: Joseph D. Chipperfield <joechip90@googlemail.com>
+Maintainer: Joseph D. Chipperfield <joseph.chipperfield@nina.no>
 Description: A package of convienient implementations of the modelling scripts used in
 	the analyses for the ECoMAP project.
 License: GPL-3 + file LICENSE
@@ -48,11 +48,7 @@ Imports:
     terra,
     sf,
     ggplot2,
-    tidyterra,
-    fmesher,
     future,
-    INLA,
-    inlabru,
     taxize,
     gridExtra,
     jsonlite,
@@ -63,7 +59,13 @@ Imports:
 LazyData: true
 Depends: R (>= 4.3.0)
 Suggests: 
+    INLA,
+    inlabru,
+    fmesher,
+    tidyterra,
     knitr,
-    rmarkdown
+    rmarkdown,
+    testthat (>= 3.0.0)
 VignetteBuilder: knitr
+Config/testthat/edition: 3
 Config/roxygen2/version: 8.1.1
