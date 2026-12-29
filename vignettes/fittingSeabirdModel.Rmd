@@ -1,0 +1,363 @@
+---
+title: "Fitting a Seabird Distribution Model"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Fitting a Seabird Distribution Model}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include=FALSE}
+needed <- c("rgbif", "geodata", "tidyterra")
+online <- all(vapply(needed, requireNamespace, logical(1), quietly = TRUE)) &&
+  !identical(Sys.getenv("ECOMAPR_VIGNETTE_OFFLINE"), "true")
+knitr::opts_chunk$set(
+  collapse = TRUE, comment = "#>", eval = online,
+  fig.width = 6.5, fig.height = 5, message = FALSE, warning = FALSE
+)
+library(ECoMAPr)
+library(ggplot2)
+set.seed(42)
+
+# Small helper used to report how long each step takes
+timings <- numeric(0)
+startTimer <- function() Sys.time()
+stopTimer <- function(label, start) {
+  secs <- as.numeric(difftime(Sys.time(), start, units = "secs"))
+  timings[label] <<- secs
+  message(sprintf("%s: %.1f seconds", label, secs))
+  invisible(secs)
+}
+```
+
+This tutorial follows the same steps as the *Creating Model Objects* vignette,
+but with real data instead of synthetic data. It models the distribution of a
+seabird, the Herring Gull (*Larus argentatus*), in a small region around
+Trondheim, Norway, and then predicts across the region.
+
+| Step | What you do | ECoMAPr functions |
+|------|-------------|-------------------|
+| 1 | Download occurrence records from GBIF | `gbifOccDownload()` (alternative) |
+| 2 | Classify the records | `classifyOccDataType()` |
+| 3 | Get climate covariates from WorldClim | `specifyCovariate()`, `createCovariateSpecList()` |
+| 4 | Extract covariate values at the records | `appendCovariateInformation()` |
+| 5 | Fit and save a model | `runSDM()` |
+| 6 | Predict across the region and map it | (base R, `terra`, `ggplot2`) |
+
+```{r offline-note, eval=!online, echo=FALSE, results="asis"}
+cat("> **Note:** the code below is shown but was not run because the vignette was",
+    "built without the packages `rgbif`, `geodata` and `tidyterra`, or with",
+    "`ECOMAPR_VIGNETTE_OFFLINE=true`. A network connection is needed to run it.")
+```
+
+You need a network connection (GBIF and WorldClim) and the suggested packages
+`rgbif`, `geodata` and `tidyterra`. The WorldClim tile (about 140 MB) is
+downloaded once and cached, so the first run is slower than later runs. Set the
+environment variable `ECOMAPR_VIGNETTE_OFFLINE=true` to skip running the code
+when building.
+
+## Define the study area
+
+The study area is a small bounding box around Trondheim, given as longitude and
+latitude in decimal degrees. `terra::ext()` creates an extent object from
+`xmin, xmax, ymin, ymax`; we use it later to crop the climate raster.
+
+```{r study-area}
+studyArea <- terra::ext(10.0, 10.9, 63.2, 63.6)
+studyArea
+```
+
+## Download occurrence records
+
+`rgbif::occ_data()` searches GBIF. We ask for Herring Gull records that have
+coordinates and fall inside the study area in 2023 and 2024. It needs no
+login. (`gbifOccDownload()` creates a full, citable GBIF download but needs a
+GBIF account, so it is not used here.)
+
+We then keep only the columns that `classifyOccDataType()` looks for: the
+dataset identifier, the occurrence status, the coordinates, any count or
+quantity information, and the event date.
+
+```{r gbif}
+timer <- startTimer()
+raw <- rgbif::occ_data(
+  scientificName = "Larus argentatus",
+  hasCoordinate = TRUE,
+  decimalLongitude = "10.0,10.9",
+  decimalLatitude = "63.2,63.6",
+  year = "2023,2024",
+  limit = 20000
+)$data
+stopTimer("Download GBIF records", timer)
+
+occurrences <- as.data.frame(raw[, c(
+  "datasetKey", "occurrenceStatus", "decimalLongitude", "decimalLatitude",
+  "individualCount", "organismQuantity", "eventDate"
+)])
+nrow(occurrences)
+table(occurrences$occurrenceStatus)
+```
+
+## Classify occurrence records
+
+`classifyOccDataType()` groups records by dataset and sorts each dataset into
+one of three types:
+
+* **presence-only**: records of where the species was seen, with no information
+  on effort,
+* **presence/absence**: datasets that contain both presences and absences,
+* **density**: datasets that report counts or abundances.
+
+GBIF reports every record here as `DETECTED` and none as `ABSENT`, so no
+dataset is presence/absence. Datasets that report counts are classed as density
+data and the rest as presence-only.
+
+```{r classify}
+classified <- classifyOccDataType(occurrences)
+vapply(unclass(classified), nrow, integer(1))
+```
+
+Because we only have detections, we treat all of these records as presences.
+
+```{r presences}
+presences <- rbind(
+  classified$presenceOnly[, c("decimalLongitude", "decimalLatitude")],
+  classified$density[, c("decimalLongitude", "decimalLatitude")]
+)
+nrow(presences)
+```
+
+## Prepare covariates from WorldClim
+
+`geodata::worldclim_tile()` downloads the WorldClim 2.1 tile (30 arc-second,
+about 1 km resolution) that contains a given location. The tile has 19
+bioclimatic variables. We keep two: annual mean temperature (`bio_1`, in
+degrees C) and annual precipitation (`bio_12`, in mm). `terra::crop()` cuts them
+down to the study area.
+
+```{r worldclim}
+timer <- startTimer()
+cacheDir <- file.path(tools::R_user_dir("ECoMAPr", "cache"), "worldclim")
+dir.create(cacheDir, recursive = TRUE, showWarnings = FALSE)
+tile <- geodata::worldclim_tile(
+  var = "bio", lon = 10.4, lat = 63.4, res = 0.5, path = cacheDir
+)
+climate <- terra::crop(tile[[c("bio_1", "bio_12")]], studyArea)
+stopTimer("Get WorldClim covariates", timer)
+climate
+```
+
+As in the previous vignette, the covariate specification stores an unevaluated
+call to `getCovariateLayer()`, so the raster has to exist as a file. We write
+each layer to a temporary directory.
+
+`specifyCovariate()` describes one covariate: where the raster is, what it
+represents (`desc`) and its units (`units`). `createCovariateSpecList()` then
+collects the named covariates into one list. The names (`bio1`, `bio12`) become
+the column names in the modelling data.
+
+```{r covariate}
+workDir <- tempfile("ecomapr-seabird-")
+dir.create(workDir)
+terra::writeRaster(climate[["bio_1"]], file.path(workDir, "bio1.tif"))
+terra::writeRaster(climate[["bio_12"]], file.path(workDir, "bio12.tif"))
+
+covariates <- createCovariateSpecList(
+  bio1 = specifyCovariate(
+    file.path(workDir, "bio1.tif"),
+    desc = "Annual mean temperature", units = "degrees C"
+  ),
+  bio12 = specifyCovariate(
+    file.path(workDir, "bio12.tif"),
+    desc = "Annual precipitation", units = "mm"
+  )
+)
+```
+
+Other raster sources work in exactly the same way. For example, CHELSA
+bioclimatic layers can be saved as GeoTIFFs and passed to `specifyCovariate()`
+in place of the WorldClim files.
+
+## Build the modelling data
+
+GBIF holds detections only, so the model needs something to compare them
+against. We keep one presence per 1 km cell (to reduce the effect of repeated
+counts at popular sites) and add 1000 random background points from the land
+cells of the study area. A presence is coded as `1` and a background point as
+`0`, so the model compares where gulls were recorded with the study area in
+general.
+
+* `terra::cellFromXY()` gives the raster cell that each record falls in.
+* `terra::xyFromCell()` gives the coordinates of the chosen background cells.
+* `sf::st_as_sf()` turns the table into an `sf` object of points with a
+  coordinate reference system (CRS), as `appendCovariateInformation()` needs.
+
+```{r model-points}
+presCells <- terra::cellFromXY(climate, as.matrix(presences))
+presences <- presences[!is.na(presCells) & !duplicated(presCells), ]
+
+landCells <- which(!is.na(terra::values(climate[["bio_1"]])[, 1]))
+background <- as.data.frame(
+  terra::xyFromCell(climate, sample(landCells, 1000))
+)
+names(background) <- c("decimalLongitude", "decimalLatitude")
+
+modelData <- sf::st_as_sf(
+  rbind(cbind(presences, presence = 1), cbind(background, presence = 0)),
+  coords = c("decimalLongitude", "decimalLatitude"),
+  crs = "EPSG:4326", remove = FALSE
+)
+```
+
+`appendCovariateInformation()` reads each covariate raster named in the
+specification list and adds the value at every point as a new column.
+
+```{r extract}
+timer <- startTimer()
+modelData <- appendCovariateInformation(modelData, covariates)
+stopTimer("Extract covariate values", timer)
+head(sf::st_drop_geometry(modelData))
+```
+
+WorldClim only has values on land, so records over water have no covariate
+values (`NA`). We drop them. We then standardise the covariates (subtract the
+mean and divide by the standard deviation) so the model coefficients are on a
+comparable scale. The means and standard deviations are kept so that exactly the
+same transformation can be applied when predicting.
+
+```{r scale}
+covariateNames <- c("bio1", "bio12")
+values <- sf::st_drop_geometry(modelData)[, covariateNames]
+modelData <- modelData[stats::complete.cases(values), ]
+
+values <- sf::st_drop_geometry(modelData)[, covariateNames]
+covMean <- sapply(values, mean)
+covSd <- sapply(values, stats::sd)
+modelData$bio1_z <- (modelData$bio1 - covMean[["bio1"]]) / covSd[["bio1"]]
+modelData$bio12_z <- (modelData$bio12 - covMean[["bio12"]]) / covSd[["bio12"]]
+table(modelData$presence)
+```
+
+## Fit and save a model
+
+`runSDM()` supplies each occurrence subset and an output directory to the model
+function you give it, and writes a log file in that directory. It always calls
+the model function with the arguments `occData` (the data), `outLoc` (where to
+save results) and `numCores` (cores it may use), plus any named arguments you
+add. The function should return `TRUE` on success.
+
+As in the previous vignette, the model function is written by us. Here it is a
+logistic regression (`glm()` with a binomial family) of presence on
+temperature and precipitation, and it saves the fitted model as `model.rds`.
+
+```{r model-function}
+fitGullModel <- function(occData, outLoc, numCores, ...) {
+  model <- glm(presence ~ bio1_z + bio12_z, family = binomial, data = occData)
+  saveRDS(model, file.path(outLoc, "model.rds"))
+  TRUE
+}
+```
+
+Now run it. `future::plan(future::sequential)` makes `runSDM()` run in the
+current R session. With a `group` argument (a column name in the data),
+`runSDM()` would instead fit one model per group, in parallel if requested
+through `numCores`.
+
+```{r fit}
+timer <- startTimer()
+future::plan(future::sequential)
+modelStatus <- runSDM(
+  fitGullModel, modelData,
+  outLoc = file.path(workDir, "models"), numCores = 1
+)
+stopTimer("Fit model", timer)
+modelStatus
+modelFiles <- list.files(
+  workDir, pattern = "^model\\.rds$", recursive = TRUE, full.names = TRUE
+)
+model <- readRDS(modelFiles[1])
+summary(model)
+```
+
+The coefficients are on the logit scale. A positive coefficient means that the
+chance of a record increases with that covariate. Here the gull is much more
+likely to be recorded in warmer cells, which in this region are the low-lying
+cells near the coast and fjord.
+
+## Predict across the study area
+
+To predict, we need covariate values for every cell of the study area.
+`terra::as.data.frame()` turns the climate raster into a table with one row per
+land cell (`na.rm = TRUE` drops sea cells) and the cell coordinates (`xy =
+TRUE`). We standardise the values with the same means and standard deviations
+used for fitting, and `predict()` returns the probability of a record for each
+cell (`type = "response"`).
+
+```{r predict}
+timer <- startTimer()
+grid <- terra::as.data.frame(climate, xy = TRUE, na.rm = TRUE)
+grid$bio1_z <- (grid$bio_1 - covMean[["bio1"]]) / covSd[["bio1"]]
+grid$bio12_z <- (grid$bio_12 - covMean[["bio12"]]) / covSd[["bio12"]]
+grid$prediction <- predict(model, newdata = grid, type = "response")
+stopTimer("Predict", timer)
+summary(grid$prediction)
+```
+
+`terra::rast(type = "xyz")` converts a table of coordinates and values back to a
+raster, which we plot with `ggplot2` and `tidyterra`, with the presence records
+overlaid.
+
+```{r map}
+predictionRaster <- terra::rast(
+  grid[, c("x", "y", "prediction")], type = "xyz", crs = "EPSG:4326"
+)
+ggplot() +
+  tidyterra::geom_spatraster(data = predictionRaster) +
+  scale_fill_viridis_c(name = "Relative\nsuitability", na.value = "transparent") +
+  geom_point(
+    data = modelData[modelData$presence == 1, ],
+    aes(decimalLongitude, decimalLatitude),
+    colour = "white", size = 0.4
+  ) +
+  coord_sf() +
+  labs(
+    title = "Herring Gull: predicted suitability",
+    subtitle = "White points are GBIF records (2023-2024)",
+    x = NULL, y = NULL
+  ) +
+  theme_minimal()
+```
+
+## Time taken
+
+```{r timings}
+data.frame(
+  step = names(timings),
+  seconds = round(unname(timings), 1),
+  row.names = NULL
+)
+```
+
+The download steps depend on your connection, and the WorldClim step is much
+faster once the tile is cached.
+
+## Things to keep in mind
+
+* **Relative, not absolute.** The zeros are random background points, not
+  surveyed absences, so the predictions depend on how many background points
+  were used. Read them as a ranking of cells, not as the probability that a
+  gull is present.
+* **Observer bias.** GBIF records are concentrated where people are, such as
+  the Trondheim urban area and the fjord shore.
+* **Marine species, land climate.** WorldClim has no values over the sea, so
+  records of birds on the water are lost. A serious seabird analysis needs
+  marine and coastal covariates.
+* **A simple model.** The model function can be replaced by any model that
+  accepts the same arguments, for example one fitted with
+  `ECoMAP_bruBackbone()`. Because `ECoMAP_bruBackbone()` names its output
+  argument `outloc` rather than `outLoc`, it must be called from a small wrapper
+  function when used with `runSDM()`.
+
+```{r cleanup, include=FALSE}
+unlink(workDir, recursive = TRUE)
+```
