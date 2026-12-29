@@ -1,0 +1,103 @@
+---
+title: "Creating Model Objects"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Creating Model Objects}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
+library(ECoMAPr)
+set.seed(42)
+```
+
+This vignette creates a small, self-contained modelling workflow. It uses only
+synthetic data in a temporary directory; no GBIF download, Sigma2 account, or
+network connection is needed.
+
+## Classify occurrence records
+
+Occurrence records are grouped by dataset. A dataset containing both presences
+and absences is retained as presence/absence data, while datasets with density
+information can be retained as density data.
+
+```{r occurrences}
+occurrences <- data.frame(
+  datasetKey = "synthetic",
+  occurrenceStatus = c(
+    "PRESENT", "ABSENT", "PRESENT", "ABSENT", "PRESENT", "PRESENT"
+  ),
+  decimalLongitude = c(0.5, 1.5, 2.5, 3.5, 0.5, 2.5),
+  decimalLatitude = c(0.5, 0.5, 0.5, 0.5, 2.5, 2.5),
+  individualCount = NA_real_,
+  organismQuantity = NA_real_,
+  eventDate = as.Date("2020-01-01") + 0:5
+)
+classified <- classifyOccDataType(occurrences)
+classified$presenceAbsence
+```
+
+## Prepare a covariate and extract values
+
+The covariate specification stores an unevaluated call to
+`getCovariateLayer()`. The raster is written locally here so that the example is
+reproducible.
+
+```{r covariate}
+workDir <- tempfile("ecomapr-vignette-")
+dir.create(workDir)
+rasterFile <- file.path(workDir, "elevation.tif")
+raster <- terra::rast(
+  nrows = 4, ncols = 4, nlyrs = 1,
+  xmin = 0, xmax = 4, ymin = 0, ymax = 4,
+  crs = "EPSG:4326", names = "elevation"
+)
+terra::values(raster) <- 1:16
+terra::writeRaster(raster, rasterFile)
+
+specification <- specifyCovariate(
+  rasterFile, desc = "elevation", units = "metres"
+)
+covariates <- createCovariateSpecList(elevation = specification)
+modelData <- sf::st_as_sf(
+  classified$presenceAbsence,
+  coords = c("decimalLongitude", "decimalLatitude"), crs = "EPSG:4326"
+)
+modelData <- appendCovariateInformation(modelData, covariates)
+modelData$response <- as.numeric(modelData$occValues)
+modelData[, c("response", "elevation")]
+```
+
+## Fit and save a model
+
+`runSDM()` supplies each occurrence subset and output directory to the supplied
+model function. This example uses sequential execution and a linear model to
+keep the vignette short; the same interface can be used with a more elaborate
+SDM function.
+
+```{r model, message=FALSE}
+fitExampleModel <- function(occData, outLoc, numCores, ...) {
+  model <- lm(response ~ elevation, data = occData)
+  saveRDS(model, file.path(outLoc, "model.rds"))
+  TRUE
+}
+future::plan(future::sequential)
+modelStatus <- runSDM(
+  fitExampleModel, modelData,
+  outLoc = file.path(workDir, "models"), numCores = 1
+)
+modelFiles <- list.files(
+  workDir, pattern = "^model\\.rds$", recursive = TRUE, full.names = TRUE
+)
+model <- readRDS(modelFiles[1])
+summary(model)
+```
+
+The fitted object is available as `model`, and its serialized representation is
+in `modelFiles[1]`. Temporary files are removed when the example finishes.
+
+```{r cleanup, include=FALSE}
+unlink(workDir, recursive = TRUE)
+```

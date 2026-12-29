@@ -1,0 +1,463 @@
+---
+title: "Fitting a Seabird Distribution Model"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Fitting a Seabird Distribution Model}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include=FALSE}
+needed <- c("rgbif", "geodata", "tidyterra", "INLA", "inlabru", "fmesher")
+online <- all(vapply(needed, requireNamespace, logical(1), quietly = TRUE)) &&
+  !identical(Sys.getenv("ECOMAPR_VIGNETTE_OFFLINE"), "true")
+knitr::opts_chunk$set(
+  collapse = TRUE, comment = "#>", eval = online,
+  fig.width = 6.5, fig.height = 5, message = FALSE, warning = FALSE
+)
+library(ECoMAPr)
+library(ggplot2)
+set.seed(42)
+
+# Small helper used to report how long each step takes
+timings <- numeric(0)
+startTimer <- function() Sys.time()
+stopTimer <- function(label, start) {
+  secs <- as.numeric(difftime(Sys.time(), start, units = "secs"))
+  timings[label] <<- secs
+  message(sprintf("%s: %.1f seconds", label, secs))
+  invisible(secs)
+}
+```
+
+This tutorial follows the same steps as the *Creating Model Objects* vignette,
+but with real data instead of synthetic data. It models the distribution of a
+seabird, the Herring Gull (*Larus argentatus*), in a small region around
+Trondheim, Norway, and then predicts across the region.
+
+The model is a **point process model**: the records are treated as the
+locations of events, and the model estimates how the *intensity* (the expected
+number of records per square kilometre) changes with climate. Because the
+likelihood integrates the intensity over the whole study area, **no background
+points or pseudo-absences are needed**. GBIF contains two kinds of gull data,
+and the model uses both at once:
+
+* **presence-only records**, from datasets that report no counts, and
+* **count records**, from datasets that report how many birds were seen.
+
+| Step | What you do | ECoMAPr functions |
+|------|-------------|-------------------|
+| 1 | Download occurrence records from GBIF | `gbifOccDownload()` (alternative) |
+| 2 | Classify the records | `classifyOccDataType()` |
+| 3 | Get climate covariates from WorldClim | `specifyCovariate()`, `createCovariateSpecList()` |
+| 4 | Prepare the point data and covariate functions | (`sf`, `terra`) |
+| 5 | Fit and save a combined model | `runSDM()`, `ECoMAP_bruBackbone()` |
+| 6 | Predict across the region and map it | (`inlabru`, `terra`, `ggplot2`) |
+
+```{r offline-note, eval=!online, echo=FALSE, results="asis"}
+cat("> **Note:** the code below is shown but was not run because the vignette was",
+    "built without the packages `rgbif`, `geodata`, `tidyterra`, `INLA`,",
+    "`inlabru` and `fmesher`, or with `ECOMAPR_VIGNETTE_OFFLINE=true`. A network",
+    "connection is needed to run it.")
+```
+
+You need a network connection (GBIF and WorldClim) and the suggested packages
+`rgbif`, `geodata`, `tidyterra`, `INLA`, `inlabru` and `fmesher`. The WorldClim
+tile (about 140 MB) is downloaded once and cached, so the first run is slower
+than later runs. Set the environment variable `ECOMAPR_VIGNETTE_OFFLINE=true` to
+skip running the code when building.
+
+## Define the study area
+
+The study area is a small bounding box around Trondheim, given as longitude and
+latitude in decimal degrees. `terra::ext()` creates an extent object from
+`xmin, xmax, ymin, ymax`; we use it later to crop the climate raster.
+
+```{r study-area}
+studyArea <- terra::ext(10.0, 10.9, 63.2, 63.6)
+studyArea
+```
+
+## Download occurrence records
+
+`rgbif::occ_data()` searches GBIF. We ask for Herring Gull records that have
+coordinates and fall inside the study area in 2023 and 2024. It needs no
+login. (`gbifOccDownload()` creates a full, citable GBIF download but needs a
+GBIF account, so it is not used here.)
+
+We then keep only the columns that `classifyOccDataType()` looks for: the
+dataset identifier, the occurrence status, the coordinates, any count or
+quantity information, and the event date.
+
+```{r gbif}
+timer <- startTimer()
+raw <- rgbif::occ_data(
+  scientificName = "Larus argentatus",
+  hasCoordinate = TRUE,
+  decimalLongitude = "10.0,10.9",
+  decimalLatitude = "63.2,63.6",
+  year = "2023,2024",
+  limit = 20000
+)$data
+stopTimer("Download GBIF records", timer)
+
+occurrences <- as.data.frame(raw[, c(
+  "datasetKey", "occurrenceStatus", "decimalLongitude", "decimalLatitude",
+  "individualCount", "organismQuantity", "eventDate"
+)])
+nrow(occurrences)
+table(occurrences$occurrenceStatus)
+```
+
+## Classify occurrence records
+
+`classifyOccDataType()` groups records by dataset and sorts each dataset into
+one of three types:
+
+* **presence-only**: records of where the species was seen, with no information
+  on effort,
+* **presence/absence**: datasets that contain both presences and absences,
+* **density**: datasets that report counts or abundances.
+
+GBIF reports every record here as `DETECTED` and none as `ABSENT`, so no
+dataset is presence/absence. Datasets that report counts are classed as
+density data, and the rest as presence-only. The counts are stored in a new
+column called `densityValues`.
+
+```{r classify}
+classified <- classifyOccDataType(occurrences)
+vapply(unclass(classified), nrow, integer(1))
+summary(classified$density$densityValues)
+```
+
+## Prepare covariates from WorldClim
+
+`geodata::worldclim_tile()` downloads the WorldClim 2.1 tile (30 arc-second,
+about 1 km resolution) that contains a given location. The tile has 19
+bioclimatic variables. We keep two: annual mean temperature (`bio_1`, in
+degrees C) and annual precipitation (`bio_12`, in mm). `terra::crop()` cuts them
+down to the study area.
+
+```{r worldclim}
+timer <- startTimer()
+cacheDir <- file.path(tools::R_user_dir("ECoMAPr", "cache"), "worldclim")
+dir.create(cacheDir, recursive = TRUE, showWarnings = FALSE)
+tile <- geodata::worldclim_tile(
+  var = "bio", lon = 10.4, lat = 63.4, res = 0.5, path = cacheDir
+)
+climate <- terra::crop(tile[[c("bio_1", "bio_12")]], studyArea)
+stopTimer("Get WorldClim covariates", timer)
+climate
+```
+
+As in the previous vignette, the covariate specification stores an unevaluated
+call to `getCovariateLayer()`, so the raster has to exist as a file. We write
+each layer to a temporary directory.
+
+`specifyCovariate()` describes one covariate: where the raster is, what it
+represents (`desc`) and its units (`units`). `createCovariateSpecList()` then
+collects the named covariates into one list. The names (`bio1`, `bio12`) are the
+names used for the covariates in the model.
+
+```{r covariate}
+workDir <- tempfile("ecomapr-seabird-")
+dir.create(workDir)
+terra::writeRaster(climate[["bio_1"]], file.path(workDir, "bio1.tif"))
+terra::writeRaster(climate[["bio_12"]], file.path(workDir, "bio12.tif"))
+
+covariates <- createCovariateSpecList(
+  bio1 = specifyCovariate(
+    file.path(workDir, "bio1.tif"),
+    desc = "Annual mean temperature", units = "degrees C"
+  ),
+  bio12 = specifyCovariate(
+    file.path(workDir, "bio12.tif"),
+    desc = "Annual precipitation", units = "mm"
+  )
+)
+```
+
+Other raster sources work in exactly the same way. For example, CHELSA
+bioclimatic layers can be saved as GeoTIFFs and passed to `specifyCovariate()`
+in place of the WorldClim files.
+
+The covariates are standardised inside the model (subtract the mean and divide
+by the standard deviation, so that coefficients are on a comparable scale). We
+take the mean and standard deviation across all land cells of the study area and
+pass them to the model function.
+
+```{r cov-stats}
+covStats <- terra::global(climate, c("mean", "sd"), na.rm = TRUE)
+covMean <- list(bio1 = covStats["bio_1", "mean"], bio12 = covStats["bio_12", "mean"])
+covSd <- list(bio1 = covStats["bio_1", "sd"], bio12 = covStats["bio_12", "sd"])
+unlist(covMean)
+unlist(covSd)
+```
+
+## Prepare the point data
+
+A point process model needs the **locations** of the records, and nothing else.
+We convert each dataset to an `sf` object of points and project them to UTM
+zone 33N (`EPSG:25833`), which has units of metres. This is necessary because
+the model integrates over the study area, which should be done in a projected
+coordinate system rather than in degrees.
+
+The study area for the model is the set of land cells with climate data. WorldClim has no values over water, so
+records that fall outside the land cells are dropped.
+
+* `terra::as.polygons()` turns the land cells into a polygon.
+* `sf::st_as_sf()` and `sf::st_transform()` create and project the points.
+* `sf::st_intersects()` finds the points that fall inside the polygon.
+
+```{r point-data}
+crsModel <- "EPSG:25833"
+
+landPolygon <- sf::st_as_sf(
+  terra::as.polygons(!is.na(climate[["bio_1"]]), dissolve = TRUE)
+)
+landPolygon <- sf::st_transform(landPolygon[landPolygon[[1]], ], crsModel)
+
+toPoints <- function(data) {
+  points <- sf::st_as_sf(
+    data, coords = c("decimalLongitude", "decimalLatitude"), crs = "EPSG:4326"
+  )
+  points <- sf::st_transform(points, crsModel)
+  points[lengths(sf::st_intersects(points, landPolygon)) > 0, ]
+}
+
+presenceOnly <- toPoints(
+  classified$presenceOnly[, c("decimalLongitude", "decimalLatitude")]
+)
+presenceOnly$type <- "presenceOnly"
+presenceOnly$count <- NA_real_
+
+counts <- toPoints(
+  classified$density[, c("decimalLongitude", "decimalLatitude", "densityValues")]
+)
+names(counts)[names(counts) == "densityValues"] <- "count"
+counts$type <- "counts"
+
+modelData <- rbind(presenceOnly[, c("type", "count")], counts[, c("type", "count")])
+table(modelData$type)
+```
+
+The two datasets are kept in one table, with the column `type` saying which
+likelihood each row belongs to.
+
+## Fit and save a model
+
+`runSDM()` supplies the data and an output directory to the model function you
+give it, and writes a log file in that directory. It always calls the model
+function with the arguments `occData` (the data), `outLoc` (where to save
+results) and `numCores` (cores it may use), plus any named arguments you add.
+The function should return `TRUE` on success.
+
+As in the previous vignette, the model function is written by us. It uses the
+objects `covariates`, `covMean` and `covSd` created above. Its job is to
+set up the inputs and call `ECoMAP_bruBackbone()`, which fits the model with
+[inlabru](https://inlabru-org.github.io/inlabru/) and saves it as `model.rds`.
+In detail, our function does the following:
+
+1. **Reads the covariates.** `eval()` runs the stored `getCovariateLayer()`
+   call in each covariate specification to load the raster.
+2. **Builds covariate functions.** `makeCovariateFunction()` (below) returns a
+   function that gives the standardised covariate value at any location. The
+   point process likelihood has to evaluate the covariates at many integration
+   points, not only at the records, so a function is more convenient than a
+   table of values.
+3. **Builds the integration domain.** The model area is the land polygon. A
+   triangular mesh (`fmesher::fm_mesh_2d_inla()`) over the polygon provides the
+   integration points; `max.edge` is the largest triangle edge in metres (finer
+   inside the area, coarser outside) and `cutoff` is the smallest distance
+   between mesh points.
+4. **Defines the model components.** The components are an intercept for each
+   dataset (`Intercept_po`, `Intercept_count`) and one linear effect for each
+   covariate. The covariate effects are *shared*, so both datasets inform the
+   same relationship with climate.
+5. **Defines the two likelihoods** with `inlabru::bru_obs()`:
+    * `family = "cp"` is the point process likelihood for the presence-only
+      records. The response is the location (`geometry`), `domain` is the mesh
+      and `samplers` is the area over which the intensity is integrated.
+    * `family = "nbinomial"` is a negative binomial likelihood for the counts.
+      It is used instead of a Poisson because the counts vary a lot (from a
+      single bird to hundreds).
+6. **Fits and saves the model.** `ECoMAP_bruBackbone()` passes the components
+   and the two observation models to `inlabru::bru()`. Because the output
+   argument is called `outloc` rather than `outLoc`, our function passes `outLoc`
+   on under that name.
+
+The separate intercepts let the two datasets differ in overall level (counts per
+record and records per square kilometre are not on the same scale). Only the
+covariate effects are shared.
+
+```{r model-function}
+makeCovariateFunction <- function(layer, mean, sd) {
+  # Fill gaps along the coast so that points near the edge get a value
+  layer <- terra::focal(layer, w = 5, fun = "mean", na.policy = "only", na.rm = TRUE)
+  packed <- terra::wrap((layer - mean) / sd)
+  function(geometry) {
+    xy <- sf::st_coordinates(sf::st_transform(sf::st_as_sf(sf::st_geometry(geometry)), 4326))
+    terra::extract(terra::unwrap(packed), xy[, 1:2, drop = FALSE])[, 1]
+  }
+}
+
+fitGullModel <- function(occData, outLoc, numCores, ...) {
+  rasters <- lapply(covariates, function(spec) eval(spec[[1]]))
+  bio1_fun <- makeCovariateFunction(rasters$bio1, covMean$bio1, covSd$bio1)
+  bio12_fun <- makeCovariateFunction(rasters$bio12, covMean$bio12, covSd$bio12)
+
+  area <- sf::st_as_sf(terra::as.polygons(!is.na(rasters$bio1), dissolve = TRUE))
+  area <- sf::st_union(sf::st_transform(area[area[[1]], ], sf::st_crs(occData)))
+  mesh <- fmesher::fm_mesh_2d_inla(
+    boundary = fmesher::fm_as_segm(area), max.edge = c(1500, 4000), cutoff = 500,
+    crs = fmesher::fm_crs(sf::st_crs(occData))
+  )
+
+  ECoMAP_bruBackbone(
+    components = ~ Intercept_po(1) + Intercept_count(1) +
+      bio1(bio1_fun(geometry), model = "linear") +
+      bio12(bio12_fun(geometry), model = "linear"),
+    occData = NULL, outloc = outLoc, numCores = numCores,
+    inlabru::bru_obs(
+      geometry ~ Intercept_po + bio1 + bio12, family = "cp",
+      data = occData[occData$type == "presenceOnly", ],
+      domain = list(geometry = mesh), samplers = sf::st_sf(geometry = area),
+      tag = "presenceOnly"
+    ),
+    inlabru::bru_obs(
+      count ~ Intercept_count + bio1 + bio12, family = "nbinomial",
+      data = occData[occData$type == "counts", ], tag = "counts"
+    )
+  )
+  TRUE
+}
+```
+
+Now run it. `future::plan(future::sequential)` makes `runSDM()` run in the
+current R session. With a `group` argument (a column name in the data),
+`runSDM()` would instead fit one model per group, in parallel if requested
+through `numCores`. As in the previous vignette, we read the saved model back
+from `model.rds`.
+
+```{r fit}
+timer <- startTimer()
+future::plan(future::sequential)
+modelStatus <- runSDM(
+  fitGullModel, modelData,
+  outLoc = file.path(workDir, "models"), numCores = 1
+)
+stopTimer("Fit model", timer)
+modelStatus
+modelFiles <- list.files(
+  workDir, pattern = "^model\\.rds$", recursive = TRUE, full.names = TRUE
+)
+model <- readRDS(modelFiles[1])
+```
+
+`summary.fixed` has the posterior summary of each coefficient: the mean, the
+standard deviation and a 95% credible interval. The effects are on the log scale
+and for standardised covariates, so they give the change in the log intensity
+for a one standard deviation increase in the covariate. An interval that does
+not include zero is evidence of an effect. The two intercepts are not
+comparable with each other (they are on different scales). The negative
+binomial `size` parameter is shown below it; small values mean the counts are
+strongly over-dispersed.
+
+```{r summary}
+model$summary.fixed[, c("mean", "sd", "0.025quant", "0.975quant")]
+model$summary.hyperpar[, c("mean", "sd")]
+```
+
+## Predict across the study area
+
+To predict, we need the covariate values for every cell of the study area. The
+model computes them itself through the covariate functions, so we only need the
+cell locations. `terra::as.data.frame(xy = TRUE, na.rm = TRUE)` returns the
+coordinates of each land cell, which we turn into projected points.
+
+`predict()` evaluates an expression using the fitted components. Here we ask for
+the intensity of the presence-only point process, `exp(Intercept_po + bio1 +
+bio12)`, which is per square metre in a metre-based projection, so we multiply
+by 1,000,000 to get the expected number of records per square kilometre.
+`n.samples` is the number of posterior samples used to summarise the result.
+
+```{r predict}
+timer <- startTimer()
+cells <- terra::as.data.frame(climate, xy = TRUE, na.rm = TRUE)
+cells <- sf::st_as_sf(cells, coords = c("x", "y"), crs = "EPSG:4326", remove = FALSE)
+cells <- sf::st_transform(cells, crsModel)
+
+prediction <- predict(
+  model, cells, ~ exp(Intercept_po + bio1 + bio12) * 1e6,
+  n.samples = 500, seed = 42
+)
+stopTimer("Predict", timer)
+summary(prediction$mean)
+```
+
+`terra::rast(type = "xyz")` converts a table of coordinates and values back to a
+raster, which we plot with `ggplot2` and `tidyterra`, with the presence-only
+records overlaid.
+
+```{r map}
+intensity <- terra::rast(
+  data.frame(x = prediction$x, y = prediction$y, z = prediction$mean),
+  type = "xyz", crs = "EPSG:4326"
+)
+recordCoords <- sf::st_coordinates(sf::st_transform(presenceOnly, 4326))
+ggplot() +
+  tidyterra::geom_spatraster(data = intensity) +
+  scale_fill_viridis_c(
+    name = "Records per\nkm2", trans = "sqrt", na.value = "transparent"
+  ) +
+  geom_point(
+    data = data.frame(lon = recordCoords[, 1], lat = recordCoords[, 2]),
+    aes(lon, lat), colour = "white", size = 0.5
+  ) +
+  coord_sf() +
+  labs(
+    title = "Herring Gull: predicted intensity",
+    subtitle = "White points are presence-only GBIF records (2023-2024)",
+    x = NULL, y = NULL
+  ) +
+  theme_minimal()
+```
+
+## Time taken
+
+```{r timings}
+data.frame(
+  step = names(timings),
+  seconds = round(unname(timings), 1),
+  row.names = NULL
+)
+```
+
+The download steps depend on your connection, and the WorldClim step is much
+faster once the tile is cached.
+
+## Things to keep in mind
+
+* **Intensity of records, not of birds.** GBIF records are concentrated where
+  people look, such as the Trondheim urban area and the fjord shore. The model
+  does not correct for this, so the map partly shows where observers are.
+* **Shared covariate effects.** Sharing the effects between the two datasets
+  assumes that expected counts and the density of records respond to climate in
+  the same way. When the datasets disagree, the combined estimate is a
+  compromise. Fitting each dataset separately (leave one `bru_obs()` out) is a
+  useful check.
+* **Counts are of detections only.** Every count is at least one, because GBIF
+  has no absences here. The negative binomial likelihood does not account for
+  this, and counts from repeated visits to the same place are all included.
+* **Marine species, land climate.** WorldClim has no values over the sea, so
+  records of birds on the water are lost. A serious seabird analysis needs
+  marine and coastal covariates.
+* **Simple model.** There are only two linear effects and no spatial random
+  field. The same `ECoMAP_bruBackbone()` call can include a spatial field (for
+  example an SPDE model on the mesh) and more covariates, and datasets of other
+  types, such as presence/absence data with `family = "binomial"`, can be added
+  as further `bru_obs()` objects.
+
+```{r cleanup, include=FALSE}
+unlink(workDir, recursive = TRUE)
+```

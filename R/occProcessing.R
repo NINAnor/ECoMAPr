@@ -74,13 +74,13 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
     }, inData = inData)
   }
   # Sanity check the dataset ID column
-  inDatatsetIDCol <- tryCatch(as.character(datasetIDCol), error = function(err) {
+  inDatasetIDCol <- tryCatch(as.character(datasetIDCol), error = function(err) {
     stop("invalid entry for the dataset ID column: ", err)
   })
-  datasetColPres <- hasCols(inDatatsetIDCol, inOccData)
+  datasetColPres <- hasCols(inDatasetIDCol, inOccData)
   if(any(!datasetColPres)) {
-    warning("the following dataset ID column names were not  found in the occurrence dataset (and will therefore be ignored): ", paste(inDatatsetIDCol[!datasetColPres], collapse = ", "))
-    inDatasetIDCol <- inDatatsetIDCol[datasetColPres]
+    warning("the following dataset ID column names were not  found in the occurrence dataset (and will therefore be ignored): ", paste(inDatasetIDCol[!datasetColPres], collapse = ", "))
+    inDatasetIDCol <- inDatasetIDCol[datasetColPres]
   }
   # Sanity check the occurrence status column
   inOccurrenceStatusCol <- tryCatch(as.character(occurrenceStatusCol), error = function(err) {
@@ -142,65 +142,99 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
       inTimeOutColName <- c(inTimeOutColName, NA)
     }
   }
+  # Empty inputs need the same output schema without running row-wise apply()
+  # and timestamp parsers, which do not handle zero-row matrices consistently.
+  if(nrow(inOccData) == 0) {
+    if(length(inTimeCol) > 0 && length(inTimeOutColName) > 0) {
+      timeNames <- inTimeOutColName[!is.na(inTimeOutColName)]
+      inOccData[timeNames] <- rep(list(character()), length(timeNames))
+    }
+    outClassList <- list(
+      presenceOnly = inOccData[0, , drop = FALSE],
+      presenceAbsence = inOccData[0, , drop = FALSE],
+      density = inOccData[0, , drop = FALSE]
+    )
+    outClassList$presenceAbsence[[inOccurrenceOutColName]] <- logical()
+    outClassList$density[[inDensityOutColName]] <- numeric()
+    attr(outClassList, "datasetIDCol") <- inDatasetIDCol
+    attr(outClassList, "occurrenceStatusCol") <- inOccurrenceStatusCol
+    attr(outClassList, "densityCol") <- inDensityCol
+    attr(outClassList, "outputColumns") <- stats::setNames(c(inOccurrenceOutColName, inDensityOutColName), c("occurrence", "density"))
+    attr(outClassList, "timeCol") <- if(length(inTimeCol) > 0 && length(inTimeOutColName) > 0) inTimeOutColName else as.character(c(NA, NA))
+    class(outClassList) <- c("classifiedOccupancyData", class(outClassList))
+    return(outClassList)
+  }
   # Initialise an output vector of data classification types
   dataType <- rep("presenceOnly", nrow(inOccData))
-  # Combine the dataset ID columns to create a unique key
-  datasetComb <- apply(X = as.matrix(as.data.frame(inOccData)[, inDatatsetIDCol, drop = FALSE]), FUN = paste, collapse = "", MARGIN = 1)
+  # Combine the dataset ID columns to create a unique key. If no ID column is
+  # available, treat the input as one dataset rather than silently ignoring all
+  # occurrence-status and density information.
+  if(length(inDatasetIDCol) > 0) {
+    datasetComb <- apply(X = as.matrix(as.data.frame(inOccData)[, inDatasetIDCol, drop = FALSE]), FUN = paste, collapse = "\r", MARGIN = 1)
+  } else {
+    datasetComb <- rep("", nrow(inOccData))
+  }
   occVal <- rep(NA, nrow(inOccData))
-  if(length(inOccurrenceStatusCol) > 0 && length(inDatatsetIDCol) > 0) {
-    # Find the datasets that have at least one absence
-    hasAbsence <- unique(datasetComb[apply(X = as.matrix(as.data.frame(inOccData)[, inOccurrenceStatusCol, drop = FALSE]), FUN = function(curRow, absenceVals) {
-      any(toupper(as.character(curRow)) %in% absenceVals)
-    }, absenceVals = absenceVals, MARGIN = 1)])
+  statusOccVal <- rep(NA, nrow(inOccData))
+  if(length(inOccurrenceStatusCol) > 0) {
+    statusData <- as.data.frame(inOccData)[, inOccurrenceStatusCol, drop = FALSE]
+    statusMatrix <- toupper(as.character(as.matrix(statusData)))
+    dim(statusMatrix) <- dim(statusData)
+    isAbsence <- !is.na(statusMatrix) & statusMatrix %in% absenceVals
+    isPresence <- !is.na(statusMatrix) & !(statusMatrix %in% absenceVals)
+    # An absence anywhere in a dataset makes the whole dataset presence/absence
+    # data. Missing statuses are not treated as presences.
+    rowHasAbsence <- apply(isAbsence, MARGIN = 1, FUN = any)
+    hasAbsence <- unique(datasetComb[rowHasAbsence])
     presAbsElement <- datasetComb %in% hasAbsence
     dataType[presAbsElement] <- "presenceAbsence"
-    # Check the relevant columns for presence/absence information
-    occVal <- apply(X = as.matrix(as.data.frame(inOccData)[, inOccurrenceStatusCol, drop = FALSE]), FUN = function(curRow, absenceVals) {
-      any(!(toupper(as.character(curRow)) %in% absenceVals))
-    }, absenceVals = absenceVals, MARGIN = 1)
+    statusOccVal <- apply(isPresence, MARGIN = 1, FUN = any)
+    statusOccVal[rowSums(!is.na(statusMatrix)) == 0] <- NA
+    occVal <- statusOccVal
     occVal[!presAbsElement] <- NA
   }
-  densVal <- rep(NA, nrow(inOccData))
-  if(length(inDensityCol) > 0 && length(inDatatsetIDCol) > 0) {
-    # Perform an initial classification based on the presence of density information in the appropriate columns
-    # Check the relevant columns for density information
-    densVal <- apply(X = as.matrix(as.data.frame(inOccData)[, inDensityCol, drop = FALSE]), FUN = function(curRow) {
-      inRow <- as.numeric(curRow)
-      indsHas <- which(!is.na(inRow))
-      if(length(indsHas) <= 0) {
-        indsHas <- NA
-      } else {
-        indsHas <- inRow[indsHas[1]]
-      }
-      indsHas
-    }, MARGIN = 1)
+  densVal <- rep(NA_real_, nrow(inOccData))
+  if(length(inDensityCol) > 0) {
+    # Use the first available numeric density value for each record.
+    densityData <- as.data.frame(inOccData)[, inDensityCol, drop = FALSE]
+    densVal <- apply(densityData, MARGIN = 1, FUN = function(curRow) {
+      inRow <- suppressWarnings(as.numeric(as.character(curRow)))
+      inRow <- inRow[!is.na(inRow)]
+      if(length(inRow) == 0) NA_real_ else inRow[1]
+    })
     dataType[!is.na(densVal)] <- "density"
-    # Revise the classification based on the nature of the density information
     # If a dataset only has 0 or 1 for the density values then the dataset is
-    # probably presence/absence data
+    # probably presence/absence data. Missing density values do not prevent
+    # classification of the other records in that dataset.
     for(curDataSet in unique(datasetComb[dataType == "density"])) {
       isCurDataSet <- datasetComb == curDataSet
-      if(all(densVal[isCurDataSet] %in% 0:1)) {
-        occVal[isCurDataSet] <- as.logical(densVal[isCurDataSet])
+      currentDensity <- densVal[isCurDataSet]
+      knownDensity <- currentDensity[!is.na(currentDensity)]
+      if(length(knownDensity) > 0 && all(knownDensity %in% 0:1)) {
+        binaryRows <- isCurDataSet & !is.na(densVal)
+        statusFallbackRows <- isCurDataSet & is.na(densVal) & !is.na(statusOccVal)
+        occVal[binaryRows] <- as.logical(densVal[binaryRows])
+        occVal[statusFallbackRows] <- statusOccVal[statusFallbackRows]
         densVal[isCurDataSet] <- NA
         dataType[isCurDataSet] <- "presenceAbsence"
       }
     }
   }
-  if(length(inOccurrenceStatusCol) > 0 && length(inDatatsetIDCol) > 0) {
-    # Revisit the presence/absence datasets and check for edge cases
+  if(any(dataType == "presenceAbsence")) {
+    # Revisit all presence/absence datasets, including binary density-only data.
     for(curDataSet in unique(datasetComb[dataType == "presenceAbsence"])) {
       isCurDataSet <- datasetComb == curDataSet
-      if(all(occVal[isCurDataSet])) {
-        # If every record in the dataset is a presence then reclassify dataset as
-        # a "presence only" dataset
-        occVal[isCurDataSet] <- NA
-        dataType[isCurDataSet] <- "presenceOnly"
-      } else if(all(!occVal[isCurDataSet])) {
-        # If every record in the dataset is an absence then reclassify the dataset as
-        # an "unknown" dataset type - and won't be used.
-        occVal[isCurDataSet] <- NA
-        dataType[isCurDataSet] <- "unknown"
+      currentOcc <- occVal[isCurDataSet]
+      # Do not make a presence-only or absence-only decision while any response
+      # in the dataset is unknown.
+      if(all(!is.na(currentOcc))) {
+        if(all(currentOcc)) {
+          occVal[isCurDataSet] <- NA
+          dataType[isCurDataSet] <- "presenceOnly"
+        } else if(all(!currentOcc)) {
+          occVal[isCurDataSet] <- NA
+          dataType[isCurDataSet] <- "unknown"
+        }
       }
     }
   }
@@ -224,10 +258,13 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
           })
           formstrings <- formstrings[!is.na(formstrings)]
           if(length(formstrings) > 0) {
-            outvals[1] <- formstrings[1]
-            # If the user requests that the entire time interval is requested then add that information
+            # With one output column retain the end of the interval, as
+            # documented; with two columns retain both endpoints.
             if(!is.na(inTimeOutColName[2])) {
+              outvals[1] <- formstrings[1]
               outvals[2] <- formstrings[length(formstrings)]
+            } else {
+              outvals[1] <- formstrings[length(formstrings)]
             }
           }
         }
@@ -251,12 +288,12 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
   }
   # Split up the different data types into a list of data frames
   outClassList <- list(
-    presenceOnly = inOccData[dataType == "presenceOnly", ],
-    presenceAbsence = inOccData[dataType == "presenceAbsence",] ,
-    density = inOccData[dataType == "density", ])
+    presenceOnly = inOccData[dataType == "presenceOnly", , drop = FALSE],
+    presenceAbsence = inOccData[dataType == "presenceAbsence", , drop = FALSE],
+    density = inOccData[dataType == "density", , drop = FALSE])
   outClassList$presenceAbsence[[inOccurrenceOutColName]] <- occVal[dataType == "presenceAbsence"]
   outClassList$density[[inDensityOutColName]] <- densVal[dataType == "density"]
-  attr(outClassList, "datasetIDCol") <- inDatatsetIDCol
+  attr(outClassList, "datasetIDCol") <- inDatasetIDCol
   attr(outClassList, "occurrenceStatusCol") <- inOccurrenceStatusCol
   attr(outClassList, "densityCol") <- inDensityCol
   attr(outClassList, "outputColumns") <- stats::setNames(c(inOccurrenceOutColName, inDensityOutColName), c("occurrence", "density"))
@@ -275,26 +312,30 @@ classifyOccDataType <- function(occData, datasetIDCol = "datasetKey", occurrence
 #' rasters and append them to a spatially-referenced data set of occurrence
 #' records.
 #'
-#' @param occData An \code{sf} or \code{classifedOccupancyData} object
-#' containing the georeferenced occurrence data.
+#' @param occData An \code{sf} object containing georeferenced occurrence
+#' points, or a \code{classifiedOccupancyData} object containing such points in
+#' each of its data-type components.
 #' @param covSpecList A \code{covariateSpecList} object (as created by
 #' \code{\link{createCovariateSpecList}}).
-#' @param timeCol A character vector containing the column containing the
-#' information on the collection date/time.  If \code{NULL} then \code{occData}
-#' is interrogated for a \code{timeCol} attribute instead and the values stored
-#' there are used instead.  If there is no \code{timeCol} attribute then there
-#' is no temporal matching of covariate layers and the value is taken from the
-#' most recently provided value instead.
+#' @param timeCol A character scalar containing the column with collection
+#' date/time information. If \code{NULL}, the \code{timeCol} attribute is used.
+#' For dated covariate specifications, the most recent layer not later than each
+#' occurrence is selected. Occurrences before the first layer receive missing
+#' covariate values. Without temporal matching, the latest dated layer
+#' (or the last supplied layer when dates are unavailable) is used.
 #'
 #' @return An \code{sf} or \code{classifiedOccupancyData} object (corresponding
-#' to the type that \code{occData} is) that has columns appended containing the
-#' values of the covariates.
+#' to the type that \code{occData} is) with one or more columns appended for the
+#' extracted covariate values.
 #'
 #' @author Joseph D. Chipperfield, \email{joechip90@@googlemail.com}
 #' @seealso \code{\link[base]{as.POSIXct}} \code{\link{createCovariateSpecList}}
 #' @export
 appendCovariateInformation <- function(occData, covSpecList, timeCol = NULL) {
-  # Sanity check the timeCol input
+  # Sanity check the covariate specification list
+  if(!inherits(covSpecList, "covariateSpecList")) {
+    stop("invalid covariate specification list input")
+  }
   inTimeCol <- timeCol
   if(is.null(inTimeCol)) {
     inTimeCol <- attr(occData, "timeCol")
@@ -303,43 +344,182 @@ appendCovariateInformation <- function(occData, covSpecList, timeCol = NULL) {
     inTimeCol <- tryCatch(as.character(inTimeCol), error = function(err) {
       stop("error encountered processing the time column argument: ", err)
     })
+    inTimeCol <- inTimeCol[!is.na(inTimeCol)]
     if(length(inTimeCol) <= 0) {
       inTimeCol <- NULL
-    } else if(length(inTimeCol) > 1) {
+    } else {
+      # When start and end columns are supplied, use the last available
+      # timestamp (the end timestamp for a two-column specification).
       inTimeCol <- inTimeCol[length(inTimeCol)]
     }
-    if(is.na(inTimeCol)) {
-      inTimeCol <- NULL
-    }
   }
-  # Sanity check the covariate specification list
-  inCovSpecList <- covSpecList
-  if(!inherits(inCovSpecList, "")) {
-    stop("invalid covariate specification list input")
-  }
-  # Function that processes an sf object
-  dataProcess <- function(occData, covSpecList, timeCol) {
-    # Sanity check the occurrence data
-    inOccData <- occData
-    if(inherits(inoccData, "sf")) {
-      inOccData <- tryCatch(sf::st_as_sf(inOccData), error = function(err) {
-        stop("error encountered processing the occupancy data: ", err)
-      })
-    }
-    timeVals <- NULL
-    if(!is.null(timeCol)) {
-      #
-    }
-    # Go through each of the covariate specification entries and retrieve
-    # the relevant index to draw information for each occurrence record
-    covTimeIndeces <- sapply(X = inCovSpecList, FUN = function(curCovSpec, inOccData, inTimeCol) {
-      # Sanity check the relevant element of the covariate specification
-      inCovSpec <- curCovSpec
-      if(!inherits(inCovSpec, "list")) {
-        inCovSpec <- as.list(inCovSpec)
+
+  # A classified occurrence object contains one data frame per data type.
+  # Process each component while retaining the class and metadata of the list.
+  if(inherits(occData, "classifiedOccupancyData")) {
+    outClass <- occData
+    for(component in names(outClass)) {
+      if(inherits(outClass[[component]], "data.frame")) {
+        outClass[[component]] <- appendCovariateInformation(
+          outClass[[component]], covSpecList, timeCol = inTimeCol
+        )
       }
-      outIndeces <- rep(length(inCovSpec), nrow(inOccData))
-      #
-    }, inOccData = inOccData, inTimeCol = inTimeCol)
+    }
+    return(outClass)
   }
+  if(!inherits(occData, "sf")) {
+    stop("occurrence data must be an sf object or classifiedOccupancyData containing sf objects")
+  }
+  if(!inherits(covSpecList, "list") || length(covSpecList) == 0) {
+    return(occData)
+  }
+  if(!is.null(inTimeCol) && !inTimeCol %in% names(occData)) {
+    warning("time column '", inTimeCol, "' was not found; using the latest covariate layer")
+    inTimeCol <- NULL
+  }
+
+  # Extract coordinates in the raster CRS.  This is done separately for each
+  # layer because a covariate specification can contain layers in different
+  # projections.
+  occurrenceCRS <- sf::st_crs(occData)
+  asXY <- function(coordinates) {
+    if(length(dim(coordinates)) != 2 || ncol(coordinates) < 2) {
+      stop("occurrence data must contain two-dimensional point coordinates")
+    }
+    # Empty sf coordinate matrices can have no dimnames. Select by position and
+    # restore the names needed by sf::st_as_sf() below.
+    out <- coordinates[, 1:2, drop = FALSE]
+    colnames(out) <- c("X", "Y")
+    out
+  }
+  coordinatesFor <- function(rast, coordinates) {
+    rasterCRS <- sf::st_crs(terra::crs(rast))
+    if(!is.na(occurrenceCRS) && !is.na(rasterCRS) && occurrenceCRS != rasterCRS) {
+      points <- sf::st_as_sf(
+        as.data.frame(coordinates), coords = c("X", "Y"), crs = occurrenceCRS
+      )
+      points <- sf::st_transform(points, rasterCRS)
+      coordinates <- asXY(sf::st_coordinates(points))
+    }
+    coordinates
+  }
+  extractLayer <- function(rast, coordinates) {
+    if(nrow(coordinates) == 0) {
+      values <- as.data.frame(rep(list(logical()), terra::nlyr(rast)))
+      names(values) <- terra::names(rast)
+      return(values)
+    }
+    values <- terra::extract(
+      rast, coordinatesFor(rast, coordinates)
+    )
+    as.data.frame(values)
+  }
+  occurrenceDates <- function(data, column) {
+    if(is.null(column)) {
+      return(rep(as.Date(NA), nrow(data)))
+    }
+    values <- data[[column]]
+    if(inherits(values, "POSIXct") || inherits(values, "Date")) {
+      return(as.Date(values))
+    }
+    parsedDates <- rep(as.Date(NA), length(values))
+    for(index in seq_along(values)) {
+      if(is.na(values[index])) {
+        next
+      }
+      parsedDates[index] <- tryCatch(
+        as.Date(as.character(values[index])),
+        error = function(err) as.Date(NA)
+      )
+    }
+    parsedDates
+  }
+
+  outData <- occData
+  coordinates <- asXY(sf::st_coordinates(occData))
+  specNames <- names(covSpecList)
+  for(specIndex in seq_along(covSpecList)) {
+    spec <- covSpecList[[specIndex]]
+    if(!inherits(spec, "covariateSpec")) {
+      stop("each covariate specification list element must be a covariateSpec")
+    }
+    if(length(spec) == 0) {
+      stop("covariate specifications must contain at least one layer")
+    }
+    layerEnv <- environment()
+    layers <- lapply(spec, function(layerCall) {
+      eval(layerCall, envir = layerEnv)
+    })
+    if(any(!vapply(layers, inherits, logical(1), what = "SpatRaster"))) {
+      stop("each covariate layer must evaluate to a SpatRaster")
+    }
+
+    layerDates <- vapply(layers, function(rast) {
+      layerDate <- attr(rast, "lyrdate")
+      if(is.null(layerDate)) {
+        return(NA_real_)
+      }
+      as.numeric(tryCatch(as.Date(layerDate), error = function(err) as.Date(NA)))
+    }, numeric(1))
+    latestLayer <- length(layers)
+    if(!anyNA(layerDates)) {
+      # Use the latest date, with input order only breaking date ties.
+      latestLayer <- order(layerDates, seq_along(layerDates))[length(layerDates)]
+    }
+    canMatchTime <- !is.null(inTimeCol) && !anyNA(layerDates) &&
+      any(!is.na(occurrenceDates(outData, inTimeCol)))
+
+    if(canMatchTime) {
+      # Select the most recent layer not later than each occurrence. Occurrences
+      # before the first layer have no eligible layer and receive missing values.
+      # Sorting here makes the result independent of the input filename order.
+      occurrenceDate <- occurrenceDates(outData, inTimeCol)
+      layerOrder <- order(layerDates, seq_along(layerDates))
+      sortedDates <- layerDates[layerOrder]
+      selectedLayers <- vapply(seq_len(nrow(outData)), function(rowIndex) {
+        if(is.na(occurrenceDate[rowIndex])) {
+          return(latestLayer)
+        }
+        interval <- findInterval(as.numeric(occurrenceDate[rowIndex]), sortedDates)
+        if(interval == 0) {
+          return(NA_integer_)
+        }
+        layerOrder[interval]
+      }, integer(1))
+      layerValues <- lapply(layers, extractLayer, coordinates = coordinates)
+      values <- layerValues[[1]][seq_len(nrow(outData)), , drop = FALSE]
+      for(rowIndex in seq_len(nrow(outData))) {
+        if(is.na(selectedLayers[rowIndex])) {
+          values[rowIndex, ] <- NA
+        } else {
+          values[rowIndex, ] <- layerValues[[selectedLayers[rowIndex]]][rowIndex, ]
+        }
+      }
+    } else {
+      # Without timestamps, use the latest dated layer when dates are
+      # available, or the last supplied layer otherwise. This also avoids
+      # reading all time slices.
+      values <- extractLayer(layers[[latestLayer]], coordinates)
+    }
+
+    if(is.null(specNames) || is.na(specNames[specIndex]) || specNames[specIndex] == "") {
+      metadataDescription <- attr(spec, "metadata")$desc
+      baseName <- if(!is.null(metadataDescription)) metadataDescription else paste0("covariate", specIndex)
+    } else {
+      baseName <- specNames[specIndex]
+    }
+    valueNames <- names(values)
+    if(length(valueNames) == 1) {
+      valueNames <- baseName
+    } else {
+      valueNames <- paste(baseName, valueNames, sep = "_")
+    }
+    valueNames <- make.unique(c(names(outData), valueNames))
+    valueNames <- valueNames[(length(names(outData)) + 1):length(valueNames)]
+    names(values) <- valueNames
+    for(valueName in valueNames) {
+      outData[[valueName]] <- values[[valueName]]
+    }
+  }
+  outData
 }

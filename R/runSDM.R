@@ -29,7 +29,8 @@
 #' available.
 #' @param ... Named arguments to be passed to \code{sdmFunc}.
 #'
-#' @return A logical vector giving the exit status of the model functions.
+#' @return A named vector containing the exit status or output location returned
+#' by each model function.
 #'
 #' @author Joseph D. Chipperfield, \email{joechip90@@googlemail.com}
 #' @seealso \code{\link[terra]{sds}}, \code{\link[terra]{rast}},
@@ -59,11 +60,13 @@ runSDM <- function(sdmFunc, occData, group = NULL, outLoc = tempdir(), numCores 
   parGroup <- tryCatch(as.character(group), error = function(err) {
     stop("error encountered processing the grouping argument: ", err)
   })
-  if(is.null(parGroup) || length(parGroup) <= 0) {
+  isUngrouped <- is.null(parGroup) || length(parGroup) <= 0
+  if(isUngrouped) {
+    # Keep the requested output directory intact. In particular, the default
+    # tempdir() must not be recursively deleted before an ungrouped model run.
     groupVals <- rep(basename(parOutLoc), nrow(parOccData))
-    parOutLoc <- dirname(parOutLoc)
   } else if(length(parGroup) == 1 && parGroup %in% names(parOccData)) {
-    groupVals <- tryCatch(as.character(parOccData[, parGroup]), error = function(err) {
+    groupVals <- tryCatch(as.character(parOccData[[parGroup]]), error = function(err) {
       stop("error encountered processing the grouping argument: unable to convert selected column to character vector(", err, ")")
     })
   } else {
@@ -75,6 +78,32 @@ runSDM <- function(sdmFunc, occData, group = NULL, outLoc = tempdir(), numCores 
     groupVals <- groupVals[!is.na(groupVals)]
   }
   uniqueGroups <- unique(groupVals)
+  if(isUngrouped) {
+    groupOutLocs <- stats::setNames(parOutLoc, uniqueGroups)
+  } else {
+    # Group values become directory names. Reject empty, relative, absolute,
+    # wildcard, and parent-directory components before any recursive deletion.
+    validateGroup <- function(group) {
+      if(length(group) != 1 || is.na(group) || !nzchar(group) ||
+         group %in% c(".", "..") || grepl("[/\\\\]", group) ||
+         grepl("^[A-Za-z]:", group) || grepl("*", group, fixed = TRUE) ||
+         grepl("?", group, fixed = TRUE) || grepl("[", group, fixed = TRUE) ||
+         grepl("]", group, fixed = TRUE)) {
+        stop("invalid grouping value: group names must be non-empty path components")
+      }
+    }
+    invisible(lapply(uniqueGroups, validateGroup))
+    outputRoot <- normalizePath(parOutLoc, mustWork = FALSE)
+    groupOutLocs <- stats::setNames(file.path(parOutLoc, uniqueGroups), uniqueGroups)
+    # Construct the containment check from the normalized parent so a
+    # first-time relative output path is handled consistently.
+    normalizedGroupOutLocs <- normalizePath(
+      file.path(outputRoot, uniqueGroups), mustWork = FALSE
+    )
+    if(any(dirname(normalizedGroupOutLocs) != outputRoot)) {
+      stop("invalid grouping value: output directory escapes the output location")
+    }
+  }
   # Process the number of cores parameter
   if(is.null(numCores) || length(numCores) <= 0) {
     parNumCores <- parallelly::availableCores()
@@ -96,19 +125,18 @@ runSDM <- function(sdmFunc, occData, group = NULL, outLoc = tempdir(), numCores 
     uniqueGroups[0:(length(uniqueGroups) - 1) %% totCores + 1 == coreNum]
   }, uniqueGroups = uniqueGroups, totCores = parNumCores[1])
   # 1.1.3 ---- Function to process groups ----
-  runGroups <- function(groupsToProc, parOutLoc, parOccData, groupVals, otherParams, sdmFunc, numCores, requiredPackages) {
+  runGroups <- function(groupsToProc, parOutLoc, parOccData, groupVals, otherParams, sdmFunc, numCores, requiredPackages, groupOutLocs) {
     # Create a future to run the group block
     future::future({
       # Iterate over each group and run the SDM on each group in turn
-      stats::setNames(sapply(X = groupsToProc, FUN = function(curGroup, parOutLoc, parOccData, groupVals, otherParams, sdmFunc, numCores) {
+      stats::setNames(sapply(X = groupsToProc, FUN = function(curGroup, parOutLoc, parOccData, groupVals, otherParams, sdmFunc, numCores, groupOutLocs) {
         # Filter out the occurrence data entries that belong in the current group
-        curOccData <- parOccData[groupVals == curGroup, ]
+        curOccData <- parOccData[groupVals == curGroup, , drop = FALSE]
         # Create an output folder to store the model outputs
-        curOutLoc <- file.path(parOutLoc, curGroup)
-        if(dir.exists(curOutLoc)) {
-          unlink(curOutLoc, recursive = TRUE)
-        }
-        if(!dir.create(curOutLoc)) {
+        curOutLoc <- groupOutLocs[[curGroup]]
+        # Grouped outputs are deleted once above with expand = FALSE. Never
+        # recursively delete an ungrouped output directory here.
+        if(!dir.exists(curOutLoc) && !dir.create(curOutLoc, recursive = TRUE)) {
           stop("unable to create output folder at ", curOutLoc)
         }
         # Redirect the output and message to a log file
@@ -128,9 +156,9 @@ runSDM <- function(sdmFunc, occData, group = NULL, outLoc = tempdir(), numCores 
         ))
         # Call the SDM function using the aggregated parameter set
         do.call(sdmFunc, allParams)
-      }, parOutLoc = parOutLoc, parOccData = parOccData, groupVals = groupVals, otherParams = otherParams, sdmFunc = sdmFunc, numCores = numCores), groupsToProc)
-    }, packages = requiredPackages, seed = TRUE, earlySignal = TRUE, conditions = structure("condition", exclude = "message"), globals = list(
-      groupsToProc = groupsToProc, parOutLoc = parOutLoc, parOccData = parOccData, groupVals = groupVals, otherParams = otherParams, sdmFunc = sdmFunc, numCores = numCores
+      }, parOutLoc = parOutLoc, parOccData = parOccData, groupVals = groupVals, otherParams = otherParams, sdmFunc = sdmFunc, numCores = numCores, groupOutLocs = groupOutLocs), groupsToProc)
+    }, packages = requiredPackages, seed = TRUE, conditions = structure("condition", exclude = "message"), globals = list(
+      groupsToProc = groupsToProc, parOutLoc = parOutLoc, parOccData = parOccData, groupVals = groupVals, otherParams = otherParams, sdmFunc = sdmFunc, numCores = numCores, groupOutLocs = groupOutLocs
     ))
   }
   # 1.1.4 ---- Process each of the groups in parallel ----
@@ -151,10 +179,13 @@ runSDM <- function(sdmFunc, occData, group = NULL, outLoc = tempdir(), numCores 
   requiredPackages <- unique(c(requiredPackages[requiredPackages != "R" & sapply(X = requiredPackages, FUN = function(curName) {
     length(find.package(curName, quiet = TRUE)) > 0
   })], loadedNamespaces()))
-  # Delete all folders that exist that coincide with folders to store model outputs
-  unlink(file.path(parOutLoc, uniqueGroups), recursive = TRUE)
+  # Delete only literal grouped output directories. Ungrouped output directories
+  # are preserved, and wildcard expansion must never be enabled here.
+  if(!isUngrouped) {
+    unlink(groupOutLocs, recursive = TRUE, expand = FALSE)
+  }
   # Start the processes
-  futureVec <- lapply(X = groupsInCores, FUN = runGroups, parOutLoc = parOutLoc, parOccData = parOccData, groupVals = groupVals, otherParams = otherParams, sdmFunc = sdmFunc, numCores = coreToUse, requiredPackages = requiredPackages)
+  futureVec <- lapply(X = groupsInCores, FUN = runGroups, parOutLoc = parOutLoc, parOccData = parOccData, groupVals = groupVals, otherParams = otherParams, sdmFunc = sdmFunc, numCores = coreToUse, requiredPackages = requiredPackages, groupOutLocs = groupOutLocs)
   statusTextLength <- 0
   while(!all(future::resolved(futureVec))) {
     # Delete previous status message
@@ -162,14 +193,14 @@ runSDM <- function(sdmFunc, occData, group = NULL, outLoc = tempdir(), numCores 
       message(rep(c("\b", " ", "\b"), rep(statusTextLength, 3)), appendLF = FALSE)
     }
     # Create a new status message about the processes
-    statusText <- paste("Process ", 1:length(groupsInCores), ": ", sapply(X = groupsInCores, FUN = function(groupVals, parOutLoc) {
+    statusText <- paste("Process ", 1:length(groupsInCores), ": ", sapply(X = groupsInCores, FUN = function(groupVals, groupOutLocs) {
       outText <- "initialising"
-      hasProcessed <- dir.exists(file.path(parOutLoc, groupVals))
+      hasProcessed <- dir.exists(groupOutLocs[groupVals])
       if(any(hasProcessed)) {
         curgroupIndx <- max(which(hasProcessed), na.rm = TRUE)
         outText <- paste("processing group ", groupVals[curgroupIndx], " (group ", curgroupIndx, " out of ", length(groupVals), ")", sep = "")
       }
-    }, parOutLoc = parOutLoc), sep = "", collapse = "\n")
+    }, groupOutLocs = groupOutLocs), sep = "", collapse = "\n")
     statusTextLength <- nchar(statusText)
     message(statusText, appendLF = FALSE)
     utils::flush.console()

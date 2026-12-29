@@ -42,7 +42,8 @@ available.}
 \item{...}{Named arguments to be passed to \code{sdmFunc}.}
 }
 \value{
-A logical vector giving the exit status of the model functions.
+A named vector containing the exit status or output location returned
+by each model function.
 }
 \description{
 This function runs a single species distribution model (or series of species
